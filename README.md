@@ -35,6 +35,14 @@ Copy this directory to `~/.hermes/plugins/linq/` (or a project-local
 hermes plugins enable linq-platform
 ```
 
+The webhook listener needs `aiohttp`, which is an *optional* Hermes
+dependency (it ships with the `hermes-agent[messaging]` extra, not the
+core install). If `hermes linq status` reports a missing dependency:
+
+```bash
+pip install aiohttp
+```
+
 ### Option B — pip install
 
 ```bash

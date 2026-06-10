@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - httpx ships with Hermes
 try:
     from aiohttp import web
     AIOHTTP_AVAILABLE = True
-except ImportError:  # pragma: no cover - aiohttp ships with Hermes
+except ImportError:  # pragma: no cover - optional in Hermes core (hermes-agent[messaging])
     AIOHTTP_AVAILABLE = False
     web = None  # type: ignore[assignment]
 
