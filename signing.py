@@ -188,17 +188,75 @@ def extract_media(parts: list) -> "list[dict]":
     return out
 
 
+def normalize_message_received_data(raw: object) -> "Optional[dict]":
+    """Normalize legacy and current Linq ``message.received`` payloads.
+
+    Early Linq webhook payloads nested message fields under ``data.message``.
+    Current deliveries use the API message resource directly, with ``id`` and
+    ``parts`` on ``data`` plus nested ``chat`` and ``sender_handle`` records.
+    Return the legacy-shaped contract consumed by the Hermes adapter so both
+    payload generations follow the same dispatch path.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    legacy_message = raw.get("message")
+    if (
+        isinstance(raw.get("chat_id"), str)
+        and isinstance(raw.get("from"), str)
+        and isinstance(legacy_message, dict)
+        and isinstance(legacy_message.get("id"), str)
+        and isinstance(legacy_message.get("parts"), list)
+    ):
+        return raw
+
+    chat = raw.get("chat")
+    sender = raw.get("sender_handle")
+    if not isinstance(chat, dict) or not isinstance(sender, dict):
+        return None
+    if not isinstance(chat.get("id"), str):
+        return None
+    if not isinstance(sender.get("handle"), str):
+        return None
+    if not isinstance(raw.get("id"), str) or not isinstance(raw.get("parts"), list):
+        return None
+
+    owner = chat.get("owner_handle")
+    recipient_phone = owner.get("handle") if isinstance(owner, dict) else ""
+    received_at = raw.get("sent_at")
+    if not isinstance(received_at, str):
+        received_at = raw.get("created_at")
+    if not isinstance(received_at, str):
+        received_at = ""
+    service = raw.get("service")
+    if service not in {"iMessage", "SMS", "RCS"}:
+        service = "iMessage"
+    return {
+        "chat_id": chat["id"],
+        "from": sender["handle"],
+        "recipient_phone": recipient_phone if isinstance(recipient_phone, str) else "",
+        "received_at": received_at,
+        "is_from_me": raw.get("direction") == "outbound" or sender.get("is_me") is True,
+        "is_group": chat.get("is_group") is True,
+        "service": service,
+        "message": {
+            "id": raw["id"],
+            "parts": raw["parts"],
+            "reply_to": raw.get("reply_to"),
+        },
+    }
+
+
 def is_group_chat(data: dict) -> bool:
-    """Heuristically classify an inbound Linq message as group vs. direct.
+    """Classify an inbound Linq message as group vs. direct.
 
-    Linq's Blue v3 ``message.received`` payload does not (in the documented
-    shape we mirror from the OpenClaw channel) carry an explicit chat-type
-    discriminator, so we look at the fields a group delivery is known to add:
-    an ``is_group`` flag, a ``group_id``/``group_name``, or a ``participants``
-    list with more than two members.  Everything else is treated as a DM.
-
-    NOTE: confirm against a live Linq group webhook and tighten if the real
-    payload exposes a first-class type field.
+    Current Linq ``message.received`` payloads carry a first-class
+    ``chat.is_group`` flag, which ``normalize_message_received_data`` maps to
+    ``is_group`` on the normalized contract.  Legacy payloads lack a chat-type
+    discriminator, so for those we fall back to the fields a group delivery is
+    known to add: an ``is_group`` flag, a ``group_id``/``group_name``, or a
+    ``participants`` list with more than two members.  Everything else is
+    treated as a DM.
     """
     if coerce_bool(data.get("is_group")):
         return True

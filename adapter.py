@@ -306,7 +306,10 @@ class LinqAdapter(BasePlatformAdapter):
                 )
             return web.Response(text="ok")
 
-        data = payload.get("data") or {}
+        data = signing.normalize_message_received_data(payload.get("data"))
+        if data is None:
+            logger.warning("[linq] rejected message.received with unsupported payload shape")
+            return web.Response(status=400, text="invalid message.received data")
         message = data.get("message") or {}
         msg_id = message.get("id")
         if not msg_id:
