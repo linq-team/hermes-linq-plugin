@@ -195,7 +195,8 @@ class LinqAdapter(BasePlatformAdapter):
 
     # -- Connection lifecycle ---------------------------------------------
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        """Start Linq; webhook delivery needs no reconnect-specific queue handling."""
         if not AIOHTTP_AVAILABLE:
             self._set_fatal_error(
                 "MISSING_DEP", "aiohttp not installed. Run: pip install aiohttp", retryable=False
@@ -306,7 +307,11 @@ class LinqAdapter(BasePlatformAdapter):
                 )
             return web.Response(text="ok")
 
-        data = payload.get("data") or {}
+        raw_data = payload.get("data")
+        data = signing.normalize_message_received_data(raw_data)
+        if data is None:
+            logger.warning("[linq] rejected message.received with unsupported payload shape")
+            return web.Response(status=400, text="invalid message.received data")
         message = data.get("message") or {}
         msg_id = message.get("id")
         if not msg_id:
@@ -315,7 +320,7 @@ class LinqAdapter(BasePlatformAdapter):
             return web.Response(text="ok (dup)")
 
         try:
-            await self._dispatch_inbound(data)
+            await self._dispatch_inbound(data, raw_message=raw_data)
         except Exception:
             logger.exception("[linq] inbound dispatch failed")
             # 200 anyway — we own the dedup; failing here would make Linq retry
@@ -334,7 +339,12 @@ class LinqAdapter(BasePlatformAdapter):
         self._seen_messages[msg_id] = now
         return False
 
-    async def _dispatch_inbound(self, data: Dict[str, Any]) -> None:
+    async def _dispatch_inbound(
+        self,
+        data: Dict[str, Any],
+        *,
+        raw_message: Any = None,
+    ) -> None:
         sender = (data.get("from") or "").strip()
         if not sender:
             logger.warning("[linq] inbound missing sender")
@@ -414,7 +424,7 @@ class LinqAdapter(BasePlatformAdapter):
             message_type=mtype,
             source=source,
             message_id=message.get("id"),
-            raw_message=data,
+            raw_message=data if raw_message is None else raw_message,
             timestamp=timestamp,
             media_urls=media_urls,
             media_types=media_types,

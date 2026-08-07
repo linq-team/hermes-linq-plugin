@@ -20,6 +20,24 @@ def _sign(secret: str, ts: int, body: bytes) -> str:
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+def _current_message_data(**overrides):
+    data = {
+        "id": "msg-2",
+        "parts": [{"type": "text", "value": "hello"}],
+        "direction": "inbound",
+        "service": "iMessage",
+        "sent_at": "2026-08-04T08:12:19Z",
+        "sender_handle": {"handle": "+15550001111", "is_me": False},
+        "chat": {
+            "id": "chat-2",
+            "is_group": False,
+            "owner_handle": {"handle": "+15550002222"},
+        },
+    }
+    data.update(overrides)
+    return data
+
+
 class VerifySignatureTest(unittest.TestCase):
     def setUp(self):
         self.secret = "s3cr3t"
@@ -140,6 +158,62 @@ class MentionGatingTest(unittest.TestCase):
 
 
 class ParsingTest(unittest.TestCase):
+    def test_normalize_legacy_message_received_data(self):
+        data = {
+            "chat_id": "chat-1",
+            "from": "+15550001111",
+            "message": {"id": "msg-1", "parts": [{"type": "text", "value": "hi"}]},
+        }
+        self.assertIs(signing.normalize_message_received_data(data), data)
+
+    def test_normalize_current_message_received_data(self):
+        data = _current_message_data(
+            reply_to={"message_id": "msg-1", "part_index": 0},
+        )
+        normalized = signing.normalize_message_received_data(data)
+        self.assertIsNotNone(normalized)
+        self.assertEqual(normalized["chat_id"], "chat-2")
+        self.assertEqual(normalized["from"], "+15550001111")
+        self.assertEqual(normalized["recipient_phone"], "+15550002222")
+        self.assertEqual(normalized["received_at"], "2026-08-04T08:12:19Z")
+        self.assertFalse(normalized["is_from_me"])
+        self.assertEqual(normalized["service"], "iMessage")
+        self.assertEqual(normalized["message"]["id"], "msg-2")
+        self.assertEqual(normalized["message"]["parts"][0]["value"], "hello")
+        self.assertEqual(normalized["message"]["reply_to"]["message_id"], "msg-1")
+
+    def test_normalize_current_payload_marks_outbound_echoes(self):
+        outbound = signing.normalize_message_received_data(
+            _current_message_data(direction="outbound")
+        )
+        self.assertTrue(outbound["is_from_me"])
+
+    def test_normalize_current_payload_allows_missing_owner_handle(self):
+        data = _current_message_data(
+            chat={"id": "chat-2", "is_group": False},
+        )
+        normalized = signing.normalize_message_received_data(data)
+        self.assertIsNone(normalized["recipient_phone"])
+
+    def test_normalize_rejects_incomplete_current_payload(self):
+        self.assertIsNone(signing.normalize_message_received_data({"id": "msg-3"}))
+
+    def test_normalize_current_payload_maps_group_flag(self):
+        dm = signing.normalize_message_received_data(_current_message_data())
+        group = signing.normalize_message_received_data(
+            _current_message_data(
+                chat={
+                    "id": "chat-3",
+                    "is_group": True,
+                    "owner_handle": {"handle": "+15550002222"},
+                },
+            )
+        )
+        self.assertFalse(dm["is_group"])
+        self.assertFalse(signing.is_group_chat(dm))
+        self.assertTrue(group["is_group"])
+        self.assertTrue(signing.is_group_chat(group))
+
     def test_extract_text_joins_text_parts(self):
         parts = [
             {"type": "text", "value": "hello"},

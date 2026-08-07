@@ -158,6 +158,7 @@ Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 
 - Real iMessage blue bubbles via the Linq API — no Mac
 - Inbound via HMAC-SHA256 signed webhooks (replay-protected, 5-min drift window)
+- Legacy (`2025-01-01`) and current (`2026-02-03`) `message.received` payloads
 - At-least-once delivery dedup on `message.id`
 - Outbound text + media-by-URL, typing indicators, read receipts
 - Inbound image attachments downloaded locally for the vision tools
@@ -196,11 +197,9 @@ runtime.
 
 ## Notes / assumptions to confirm against a live account
 
-- **Group detection.** Linq's documented `message.received` payload (mirrored
-  from the OpenClaw plugin) does not include a first-class chat-type field, so
-  `signing.is_group_chat()` infers group vs. DM from `is_group` / `group_id` /
-  `participants`. Confirm against a real Linq group webhook and tighten if Linq
-  exposes an explicit type.
+- **Webhook versions.** Current `2026-02-03` payloads use `chat.is_group`
+  directly. Legacy `2025-01-01` payloads retain the adapter's fallback group
+  heuristics for compatibility.
 - **Outbound media.** Linq sends media by **public URL**, not multipart upload,
   so `send_image` forwards a URL and the standalone/cron path skips local files
   with a logged note. If your Linq plan offers an upload endpoint, wire it into
