@@ -195,8 +195,20 @@ class ParsingTest(unittest.TestCase):
         normalized = signing.normalize_message_received_data(data)
         self.assertIsNone(normalized["recipient_phone"])
 
-    def test_normalize_rejects_incomplete_current_payload(self):
-        self.assertIsNone(signing.normalize_message_received_data({"id": "msg-3"}))
+    def test_normalize_handles_invalid_current_payloads(self):
+        invalid_required_fields = (
+            {"id": "msg-3"},
+            _current_message_data(chat={"id": "", "is_group": False}),
+            _current_message_data(sender_handle={"handle": "   "}),
+        )
+        for data in invalid_required_fields:
+            with self.subTest(data=data):
+                self.assertIsNone(signing.normalize_message_received_data(data))
+
+        malformed_reply = signing.normalize_message_received_data(
+            _current_message_data(reply_to="msg-1")
+        )
+        self.assertIsNone(malformed_reply["message"]["reply_to"])
 
     def test_normalize_current_payload_maps_group_flag(self):
         dm = signing.normalize_message_received_data(_current_message_data())

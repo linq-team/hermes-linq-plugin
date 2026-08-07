@@ -214,9 +214,11 @@ def normalize_message_received_data(raw: object) -> "Optional[dict]":
     sender = raw.get("sender_handle")
     if not isinstance(chat, dict) or not isinstance(sender, dict):
         return None
-    if not isinstance(chat.get("id"), str):
+    chat_id = chat.get("id")
+    sender_handle = sender.get("handle")
+    if not isinstance(chat_id, str) or not chat_id.strip():
         return None
-    if not isinstance(sender.get("handle"), str):
+    if not isinstance(sender_handle, str) or not sender_handle.strip():
         return None
     if not isinstance(raw.get("id"), str) or not isinstance(raw.get("parts"), list):
         return None
@@ -228,9 +230,12 @@ def normalize_message_received_data(raw: object) -> "Optional[dict]":
     received_at = raw.get("sent_at")
     if not isinstance(received_at, str):
         received_at = ""
+    reply_to = raw.get("reply_to")
+    if not isinstance(reply_to, dict):
+        reply_to = None
     return {
-        "chat_id": chat["id"],
-        "from": sender["handle"],
+        "chat_id": chat_id,
+        "from": sender_handle,
         "recipient_phone": recipient_phone,
         "received_at": received_at,
         "is_from_me": raw.get("direction") == "outbound",
@@ -239,7 +244,7 @@ def normalize_message_received_data(raw: object) -> "Optional[dict]":
         "message": {
             "id": raw["id"],
             "parts": raw["parts"],
-            "reply_to": raw.get("reply_to"),
+            "reply_to": reply_to,
         },
     }
 
