@@ -176,6 +176,8 @@ Outbound:  agent → LinqClient (httpx) → Linq REST API → iMessage
 - `adapter.py` — `LinqAdapter(BasePlatformAdapter)`, the webhook server, and the
   `register(ctx)` plugin entry point.
 - `linq_api.py` — async Linq REST client (send / typing / read / reaction / probe).
+  `send_reaction` takes the standard tapbacks plus `custom` (any emoji or image
+  as a tapback) and `sticker` (an emoji or image peeled onto the message).
 - `signing.py` — dependency-free webhook-signature verification, mention gating,
   and payload parsing (unit-tested in isolation).
 - `auth.py` — credential storage in `~/.hermes/auth.json`.
@@ -184,13 +186,14 @@ Outbound:  agent → LinqClient (httpx) → Linq REST API → iMessage
 ## Development
 
 The security-critical and parsing logic lives in `signing.py` and `auth.py`,
-which import nothing from Hermes, so the test suite runs anywhere:
+which import nothing from Hermes, so the test suite runs anywhere. The
+reaction request body in `linq_api.py` is tested the same way:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-`adapter.py`, `cli.py`, and `linq_api.py` import the host `gateway.*` package
+`adapter.py` and `cli.py` import the host `gateway.*` package
 and Hermes' `BasePlatformAdapter`, so they exercise fully only inside a Hermes
 runtime.
 
