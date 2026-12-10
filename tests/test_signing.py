@@ -177,5 +177,167 @@ class ParsingTest(unittest.TestCase):
         self.assertTrue(signing.coerce_bool(None, default=True))
 
 
+# ``message.received`` examples from Linq's v3 webhook reference.
+RECEIVED_2025_01_01 = {
+    "api_version": "v3",
+    "webhook_version": "2025-01-01",
+    "event_type": "message.received",
+    "event_id": "2915e81c-5068-4796-ace2-21d2c94ad298",
+    "created_at": "2026-02-05T19:31:13.736444093Z",
+    "data": {
+        "chat_id": "8f392755-6865-4b18-880a-227f9d8b458f",
+        "from": "+12025559876",
+        "from_handle": {
+            "handle": "+12025559876",
+            "id": "e604375a-5913-483a-8278-c631e8f0ffda",
+            "is_me": False,
+            "service": "iMessage",
+            "status": "active",
+        },
+        "idempotency_key": None,
+        "is_from_me": False,
+        "is_group": False,
+        "message": {
+            "created_at": "2026-02-05T19:31:12.892Z",
+            "delivered_at": None,
+            "id": "89e3566e-1d13-49e5-a8ee-48490d5bfeb7",
+            "is_delivered": False,
+            "is_read": False,
+            "parts": [{"type": "text", "value": "Hello!"}],
+            "read_at": None,
+            "sent_at": "2026-02-05T19:31:13.074Z",
+            "updated_at": "2026-02-05T19:31:13.712Z",
+        },
+        "preferred_service": None,
+        "received_at": "2026-02-05T19:31:13.074Z",
+        "recipient_handle": {
+            "handle": "+12025551234",
+            "id": "6d6c617f-187a-4dcd-a0d5-988347a8c092",
+            "is_me": True,
+            "service": "iMessage",
+            "status": "active",
+        },
+        "recipient_phone": None,
+        "service": "iMessage",
+    },
+}
+
+RECEIVED_2026_02_03 = {
+    "api_version": "v3",
+    "webhook_version": "2026-02-03",
+    "event_type": "message.received",
+    "event_id": "2915e81c-5068-4796-ace2-21d2c94ad298",
+    "created_at": "2026-02-05T19:31:13.736444093Z",
+    "data": {
+        "chat": {
+            "id": "8f392755-6865-4b18-880a-227f9d8b458f",
+            "is_group": False,
+            "owner_handle": {
+                "handle": "+12025551234",
+                "id": "6d6c617f-187a-4dcd-a0d5-988347a8c092",
+                "is_me": True,
+                "line_type": "iMessage",
+                "service": "iMessage",
+                "status": "active",
+            },
+        },
+        "id": "89e3566e-1d13-49e5-a8ee-48490d5bfeb7",
+        "direction": "inbound",
+        "sender_handle": {
+            "handle": "+12025559876",
+            "id": "e604375a-5913-483a-8278-c631e8f0ffda",
+            "is_me": False,
+            "service": "iMessage",
+            "status": "active",
+        },
+        "parts": [{"type": "text", "value": "Hello!"}],
+        "effect": None,
+        "subject": None,
+        "reply_to": None,
+        "sent_at": "2026-02-05T19:31:13.074Z",
+        "delivered_at": None,
+        "read_at": None,
+        "service": "iMessage",
+    },
+}
+
+
+class NormalizeInboundTest(unittest.TestCase):
+    def test_2025_01_01_unchanged(self):
+        self.assertIs(
+            signing.normalize_inbound(RECEIVED_2025_01_01),
+            RECEIVED_2025_01_01["data"],
+        )
+
+    def test_missing_version_treated_as_2025_01_01(self):
+        payload = {k: v for k, v in RECEIVED_2025_01_01.items() if k != "webhook_version"}
+        self.assertIs(signing.normalize_inbound(payload), payload["data"])
+
+    def test_2026_02_03_mapped(self):
+        self.assertEqual(
+            signing.normalize_inbound(RECEIVED_2026_02_03),
+            {
+                "chat_id": "8f392755-6865-4b18-880a-227f9d8b458f",
+                "is_group": False,
+                "from": "+12025559876",
+                "is_from_me": False,
+                "recipient_phone": "+12025551234",
+                "received_at": "2026-02-05T19:31:13.074Z",
+                "service": "iMessage",
+                "message": {
+                    "id": "89e3566e-1d13-49e5-a8ee-48490d5bfeb7",
+                    "parts": [{"type": "text", "value": "Hello!"}],
+                },
+            },
+        )
+
+    def test_both_versions_agree(self):
+        """Every field the adapter reads comes out the same for both versions."""
+        old = signing.normalize_inbound(RECEIVED_2025_01_01)
+        new = signing.normalize_inbound(RECEIVED_2026_02_03)
+        self.assertEqual(new["message"]["id"], old["message"]["id"])  # dedup key
+        self.assertEqual(new["message"]["parts"], old["message"]["parts"])
+        self.assertEqual(signing.extract_text(new["message"]["parts"]), "Hello!")
+        for key in ("chat_id", "from", "is_from_me", "received_at", "service"):
+            self.assertEqual(new[key], old[key], key)
+        self.assertEqual(signing.is_group_chat(new), signing.is_group_chat(old))
+
+    def test_2026_02_03_reply_and_outbound(self):
+        data = dict(
+            RECEIVED_2026_02_03["data"],
+            direction="outbound",
+            reply_to={"message_id": "11111111-1111-1111-1111-111111111111", "part_index": 0},
+        )
+        chat = dict(data["chat"], is_group=True)
+        data["chat"] = chat
+        normalized = signing.normalize_inbound(dict(RECEIVED_2026_02_03, data=data))
+        self.assertTrue(normalized["is_from_me"])
+        self.assertTrue(signing.is_group_chat(normalized))
+        self.assertEqual(
+            normalized["message"]["reply_to"]["message_id"],
+            "11111111-1111-1111-1111-111111111111",
+        )
+
+    def test_2026_02_03_media_parts(self):
+        part = {
+            "type": "media",
+            "id": "f13dda7d-ecac-49eb-b3fe-16fe286abf19",
+            "filename": "photo.gif",
+            "mime_type": "image/gif",
+            "size_bytes": 2776819,
+            "url": "https://cdn.linqapp.com/attachments/f13dda7d/photo.gif?signature=...",
+        }
+        data = dict(RECEIVED_2026_02_03["data"], parts=[part])
+        normalized = signing.normalize_inbound(dict(RECEIVED_2026_02_03, data=data))
+        self.assertEqual(
+            signing.extract_media(normalized["message"]["parts"]),
+            [{"url": part["url"], "mime_type": "image/gif", "filename": "photo.gif"}],
+        )
+
+    def test_missing_data(self):
+        self.assertEqual(signing.normalize_inbound({"webhook_version": "2026-02-03"})["message"]["id"], None)
+        self.assertEqual(signing.normalize_inbound({}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

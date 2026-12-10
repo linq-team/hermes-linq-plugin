@@ -306,7 +306,10 @@ class LinqAdapter(BasePlatformAdapter):
                 )
             return web.Response(text="ok")
 
-        data = payload.get("data") or {}
+        # Both webhook versions are accepted; 2026-02-03 payloads are mapped
+        # onto the 2025-01-01 layout, so the message id (and the dedup key) is
+        # the same field either way.
+        data = signing.normalize_inbound(payload)
         message = data.get("message") or {}
         msg_id = message.get("id")
         if not msg_id:
@@ -315,7 +318,7 @@ class LinqAdapter(BasePlatformAdapter):
             return web.Response(text="ok (dup)")
 
         try:
-            await self._dispatch_inbound(data)
+            await self._dispatch_inbound(data, raw=payload.get("data") or {})
         except Exception:
             logger.exception("[linq] inbound dispatch failed")
             # 200 anyway — we own the dedup; failing here would make Linq retry
@@ -334,7 +337,12 @@ class LinqAdapter(BasePlatformAdapter):
         self._seen_messages[msg_id] = now
         return False
 
-    async def _dispatch_inbound(self, data: Dict[str, Any]) -> None:
+    async def _dispatch_inbound(self, data: Dict[str, Any], raw: Optional[Dict[str, Any]] = None) -> None:
+        """Handle a ``message.received`` ``data`` dict in the 2025-01-01 layout.
+
+        ``raw`` is the payload's original ``data`` (it differs from ``data``
+        for 2026-02-03 payloads) and is passed on as the event's raw message.
+        """
         sender = (data.get("from") or "").strip()
         if not sender:
             logger.warning("[linq] inbound missing sender")
@@ -414,7 +422,7 @@ class LinqAdapter(BasePlatformAdapter):
             message_type=mtype,
             source=source,
             message_id=message.get("id"),
-            raw_message=data,
+            raw_message=raw if raw is not None else data,
             timestamp=timestamp,
             media_urls=media_urls,
             media_types=media_types,
