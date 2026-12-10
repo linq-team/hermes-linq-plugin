@@ -11,7 +11,7 @@ Endpoints (base: ``https://api.linqapp.com/api/partner/v3``)::
     POST /chats/{chat_id}/messages      send a message (text and/or media parts)
     POST /chats/{chat_id}/typing        start a typing indicator
     POST /chats/{chat_id}/read          mark the chat read
-    POST /messages/{message_id}/reactions   add/remove a tapback
+    POST /messages/{message_id}/reactions   add/remove a tapback or sticker
     GET  /phonenumbers                  list the account's Linq numbers (probe)
 
 Auth is a bearer token (``LINQ_API_TOKEN``).
@@ -36,8 +36,10 @@ USER_AGENT = "Hermes-Linq/0.1"
 _MAX_RETRIES = 2
 _RETRY_DELAY_MS = 500
 
-# Reactions Linq's tapback API understands.
-REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
+# Reaction types Linq's reactions API accepts. The first six are the standard
+# iMessage tapbacks. ``custom`` is a tapback with any emoji or an image, and
+# ``sticker`` peels an emoji or image onto the message bubble itself.
+REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question", "custom", "sticker")
 
 
 class LinqApiError(RuntimeError):
@@ -177,13 +179,40 @@ class LinqClient:
         reaction_type: str,
         *,
         operation: str = "add",
+        custom_emoji: Optional[str] = None,
+        emoji: Optional[str] = None,
+        url: Optional[str] = None,
+        attachment_id: Optional[str] = None,
+        placement: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        if reaction_type not in REACTION_TYPES:
-            raise ValueError(f"unknown reaction type: {reaction_type}")
+        """Add or remove a reaction on a message.
+
+        ``reaction_type`` is one of :data:`REACTION_TYPES`. The extra fields are
+        only for ``custom`` and ``sticker``:
+
+        - ``custom`` (add): exactly one of ``custom_emoji`` (an emoji tapback),
+          ``url`` or ``attachment_id`` (an image tapback). To remove an emoji
+          tapback, pass the same ``custom_emoji``.
+        - ``sticker`` (add only; stickers can't be removed): exactly one of
+          ``emoji``, ``url`` or ``attachment_id``, plus an optional
+          ``placement`` dict (``x``, ``y``, ``scale``, ``rotation``, ``anchor``).
+
+        ``url`` must be a Linq attachment URL and ``attachment_id`` an image
+        uploaded to Linq.
+        """
+        body = _reaction_body(
+            reaction_type,
+            operation=operation,
+            custom_emoji=custom_emoji,
+            emoji=emoji,
+            url=url,
+            attachment_id=attachment_id,
+            placement=placement,
+        )
         return await self._fire_and_forget(
             "POST",
             f"/messages/{_quote(message_id)}/reactions",
-            json_body={"operation": operation, "type": reaction_type},
+            json_body=body,
         )
 
     async def list_phone_numbers(self, *, timeout: Optional[float] = None) -> List[str]:
@@ -216,6 +245,56 @@ class LinqClient:
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("[linq] %s %s failed: %s", method, path, exc)
             return False
+
+
+def _reaction_body(
+    reaction_type: str,
+    *,
+    operation: str = "add",
+    custom_emoji: Optional[str] = None,
+    emoji: Optional[str] = None,
+    url: Optional[str] = None,
+    attachment_id: Optional[str] = None,
+    placement: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build and check the JSON body for ``POST /messages/{id}/reactions``."""
+    if reaction_type not in REACTION_TYPES:
+        raise ValueError(
+            f"unknown reaction type: {reaction_type} (expected one of: {', '.join(REACTION_TYPES)})"
+        )
+
+    if custom_emoji is not None and reaction_type != "custom":
+        raise ValueError('custom_emoji is only valid for reaction type "custom"')
+    if emoji is not None and reaction_type != "sticker":
+        raise ValueError('emoji is only valid for reaction type "sticker"')
+    if placement is not None and reaction_type != "sticker":
+        raise ValueError('placement is only valid for reaction type "sticker"')
+    if (url is not None or attachment_id is not None) and reaction_type not in ("custom", "sticker"):
+        raise ValueError('url and attachment_id are only valid for reaction types "custom" and "sticker"')
+
+    if reaction_type == "sticker":
+        if operation != "add":
+            raise ValueError("stickers can't be removed")
+        if sum(v is not None for v in (emoji, url, attachment_id)) != 1:
+            raise ValueError('reaction type "sticker" needs exactly one of emoji, url or attachment_id')
+    if (
+        reaction_type == "custom"
+        and operation == "add"
+        and sum(v is not None for v in (custom_emoji, url, attachment_id)) != 1
+    ):
+        raise ValueError('reaction type "custom" needs exactly one of custom_emoji, url or attachment_id')
+
+    body: Dict[str, Any] = {"operation": operation, "type": reaction_type}
+    for key, value in (
+        ("custom_emoji", custom_emoji),
+        ("emoji", emoji),
+        ("url", url),
+        ("attachment_id", attachment_id),
+        ("placement", placement),
+    ):
+        if value is not None:
+            body[key] = value
+    return body
 
 
 def _quote(value: str) -> str:
