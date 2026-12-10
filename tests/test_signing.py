@@ -177,5 +177,74 @@ class ParsingTest(unittest.TestCase):
         self.assertTrue(signing.coerce_bool(None, default=True))
 
 
+# Trimmed from the v3 webhook payload examples.
+REACTION_DATA = {
+    "chat_id": "550e8400-e29b-41d4-a716-446655440000",
+    "message_id": "550e8400-e29b-41d4-a716-446655440001",
+    "part_index": 0,
+    "reaction_id": "9f8b1c2d-3e4f-5061-7283-94a5b6c7d8e9",
+    "reaction_type": "love",
+    "custom_emoji": None,
+    "is_from_me": False,
+    "from": "+14155559876",
+    "service": "iMessage",
+    "sticker": None,
+}
+
+
+class ParseReactionEventTest(unittest.TestCase):
+    def test_reaction_added(self):
+        self.assertEqual(
+            signing.parse_reaction_event("reaction.added", REACTION_DATA),
+            {
+                "operation": "add",
+                "type": "love",
+                "custom_emoji": None,
+                "message_id": "550e8400-e29b-41d4-a716-446655440001",
+                "from": "+14155559876",
+                "is_from_me": False,
+            },
+        )
+
+    def test_reaction_removed_custom(self):
+        data = dict(REACTION_DATA, reaction_type="custom", custom_emoji="😍", is_from_me=True)
+        parsed = signing.parse_reaction_event("reaction.removed", data)
+        self.assertEqual(parsed["operation"], "remove")
+        self.assertEqual(parsed["type"], "custom")
+        self.assertEqual(parsed["custom_emoji"], "😍")
+        self.assertTrue(parsed["is_from_me"])
+
+    def test_other_events_ignored(self):
+        for event_type in ("reaction.received", "message.received", "message.delivered", None):
+            self.assertIsNone(signing.parse_reaction_event(event_type, REACTION_DATA))
+
+
+class ParseDeliveryEventTest(unittest.TestCase):
+    def test_delivered_2026_02_03_flat_id(self):
+        data = {"chat": {"id": "c1"}, "id": "m1", "direction": "outbound"}
+        self.assertEqual(
+            signing.parse_delivery_event("message.delivered", data),
+            {"status": "delivered", "message_id": "m1", "reason": None},
+        )
+
+    def test_read_2025_01_01_message_id(self):
+        data = {"chat_id": "c1", "message": {"id": "m1"}, "message_id": "m1"}
+        self.assertEqual(
+            signing.parse_delivery_event("message.read", data),
+            {"status": "read", "message_id": "m1", "reason": None},
+        )
+
+    def test_failed(self):
+        data = {"chat_id": "c1", "message_id": "m1", "code": 4002, "reason": "Phone not available"}
+        self.assertEqual(
+            signing.parse_delivery_event("message.failed", data),
+            {"status": "failed", "message_id": "m1", "reason": "Phone not available"},
+        )
+
+    def test_other_events_ignored(self):
+        for event_type in ("message.delivery_status", "message.sent", "reaction.added", None):
+            self.assertIsNone(signing.parse_delivery_event(event_type, {"message_id": "m1"}))
+
+
 if __name__ == "__main__":
     unittest.main()

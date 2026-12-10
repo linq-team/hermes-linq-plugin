@@ -290,19 +290,21 @@ class LinqAdapter(BasePlatformAdapter):
         if event_type != "message.received":
             # Acknowledge reactions / delivery receipts / future event types
             # with 200 so Linq doesn't retry them.  Log the interesting ones.
-            if event_type == "reaction.received":
-                data = payload.get("data") or {}
-                if not data.get("is_from_me"):
-                    reaction = data.get("reaction") or {}
+            data = payload.get("data") or {}
+            reaction = signing.parse_reaction_event(event_type, data)
+            delivery = signing.parse_delivery_event(event_type, data)
+            if reaction is not None:
+                if not reaction["is_from_me"]:
                     logger.debug(
                         "[linq] reaction %s %s from=%s msg=%s",
-                        reaction.get("operation"), reaction.get("type"),
-                        _redact(data.get("from")), data.get("message_id"),
+                        reaction["operation"], reaction["type"],
+                        _redact(reaction["from"]), reaction["message_id"],
                     )
-            elif event_type == "message.delivery_status":
-                data = payload.get("data") or {}
+            elif delivery is not None:
                 logger.debug(
-                    "[linq] delivery %s msg=%s", data.get("status"), data.get("message_id")
+                    "[linq] %s msg=%s%s",
+                    delivery["status"], delivery["message_id"],
+                    f" reason={delivery['reason']}" if delivery["reason"] else "",
                 )
             return web.Response(text="ok")
 

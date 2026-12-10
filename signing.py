@@ -209,3 +209,47 @@ def is_group_chat(data: dict) -> bool:
         return True
     chat_type = str(data.get("chat_type") or "").lower()
     return chat_type in {"group", "groupchat", "group_chat"}
+
+
+# v3 webhook events that report on a reaction, mapped to the operation they
+# represent.  The reaction fields sit at the top of ``data`` in every webhook
+# version.
+REACTION_EVENTS = {"reaction.added": "add", "reaction.removed": "remove"}
+
+# v3 webhook events that report on an outbound message's delivery.
+DELIVERY_EVENTS = ("message.delivered", "message.read", "message.failed")
+
+
+def parse_reaction_event(event_type: Optional[str], data: dict) -> Optional[dict]:
+    """Pull the useful fields out of a ``reaction.added`` / ``reaction.removed``.
+
+    Returns ``None`` for any other event type.
+    """
+    operation = REACTION_EVENTS.get(event_type or "")
+    if operation is None:
+        return None
+    return {
+        "operation": operation,
+        "type": data.get("reaction_type"),
+        "custom_emoji": data.get("custom_emoji"),
+        "message_id": data.get("message_id"),
+        "from": data.get("from"),
+        "is_from_me": coerce_bool(data.get("is_from_me")),
+    }
+
+
+def parse_delivery_event(event_type: Optional[str], data: dict) -> Optional[dict]:
+    """Pull the useful fields out of a ``message.delivered/read/failed`` event.
+
+    ``status`` is ``delivered``, ``read`` or ``failed``.  The message id is
+    ``data.message_id`` on ``message.failed`` and on ``2025-01-01`` payloads,
+    and ``data.id`` on ``2026-02-03`` delivered/read payloads, where the
+    message fields are flat.  Returns ``None`` for any other event type.
+    """
+    if event_type not in DELIVERY_EVENTS:
+        return None
+    return {
+        "status": event_type.split(".", 1)[1],
+        "message_id": data.get("message_id") or data.get("id"),
+        "reason": data.get("reason"),
+    }
