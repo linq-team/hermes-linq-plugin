@@ -50,7 +50,7 @@ optional_env:
     prompt: "Send read receipts?"
     password: false
   - name: LINQ_ALLOWED_USERS
-    description: "Comma-separated E.164 phone numbers allowed to talk to the bot"
+    description: "Comma-separated E.164 phone numbers allowed to talk to the bot, in direct messages and groups"
     prompt: "Allowed users (comma-separated)"
     password: false
   - name: LINQ_ALLOW_ALL_USERS
@@ -58,7 +58,7 @@ optional_env:
     prompt: "Allow all users? (true/false)"
     password: false
   - name: LINQ_REQUIRE_MENTION
-    description: "Ignore group-chat messages unless they match a mention wake word (true/false, default false)"
+    description: "In a group, answer only a mention, a wake word or a reply to the agent (true/false, default true)"
     prompt: "Require a mention in group chats?"
     password: false
   - name: LINQ_MENTION_PATTERNS

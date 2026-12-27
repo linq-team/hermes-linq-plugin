@@ -5,6 +5,7 @@ httpx, or aiohttp required.  Run with:  python -m unittest discover -s tests
 """
 import hashlib
 import hmac
+import json
 import os
 import sys
 import time
@@ -159,13 +160,40 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(media[0]["url"], "https://x/y.jpg")
         self.assertEqual(media[0]["mime_type"], "image/jpeg")
 
-    def test_is_group_chat_heuristics(self):
-        self.assertTrue(signing.is_group_chat({"is_group": True}))
-        self.assertTrue(signing.is_group_chat({"group_id": "g1"}))
-        self.assertTrue(signing.is_group_chat({"participants": ["a", "b", "c"]}))
-        self.assertTrue(signing.is_group_chat({"chat_type": "group"}))
-        self.assertFalse(signing.is_group_chat({"from": "+15551112222"}))
-        self.assertFalse(signing.is_group_chat({"participants": ["a", "b"]}))
+    def test_mention_patterns_with_a_comma(self):
+        def matches(raw, text):
+            return signing.message_matches_mention(text, signing.compile_mention_patterns(raw))
+
+        for raw in ("hermes[:,]?", r"(?<![\w@])@?hermes\b[,:\-]?"):
+            self.assertTrue(matches(raw, "Hermes, hi"), raw)
+            self.assertFalse(matches(raw, "lunch at noon?"), raw)
+        self.assertTrue(matches("hermes, jarvis", "jarvis hi"))
+        self.assertFalse(matches(["x?", "("], "lunch"))
+
+    def test_allowlist_shapes(self):
+        people = {"+12025550001", "+12025550002"}
+        for raw in (sorted(people), json.dumps(sorted(people)), " , ".join(people) + ","):
+            self.assertEqual(signing.parse_allowlist(raw), people)
+        self.assertEqual(signing.parse_allowlist(12025550001), {"12025550001"})
+        self.assertEqual(signing.parse_allowlist(None), set())
+        self.assertEqual(signing.parse_allowlist(""), set())
+
+    def test_own_mention(self):
+        def part(value, start, end, is_me=True):
+            mention = {"handle": "+12025551234", "is_me": is_me, "range": [start, end]}
+            return {"type": "text", "value": value, "mentions": [mention]}
+
+        def text(parts):
+            return signing.extract_text(signing.strip_own_mention(parts))
+
+        self.assertTrue(signing.mentions_me([part("Agent hi", 0, 5)]))
+        self.assertFalse(signing.mentions_me([part("Sam hi", 0, 3, is_me=False)]))
+        self.assertFalse(signing.mentions_me([{"type": "text", "value": "Agent hi"}]))
+        self.assertEqual(text([part("Agent /status", 0, 5)]), "/status")
+        self.assertEqual(text([part("\U0001f916Bot, hi", 0, 5)]), "hi")  # the emoji counts as two
+        self.assertEqual(text([part("ask Agent", 4, 9)]), "ask Agent")
+        self.assertEqual(text([part("Sam hi", 0, 3, is_me=False)]), "Sam hi")
+        self.assertEqual(text([part("Agent", 0, 5)]), "Agent")
 
     def test_coerce_helpers(self):
         self.assertEqual(signing.coerce_port("8790", 1), 8790)
@@ -175,6 +203,8 @@ class ParsingTest(unittest.TestCase):
         self.assertTrue(signing.coerce_bool(True))
         self.assertFalse(signing.coerce_bool("off"))
         self.assertTrue(signing.coerce_bool(None, default=True))
+        self.assertTrue(signing.coerce_bool("", default=True))
+        self.assertFalse(signing.coerce_bool("false", default=True))
 
 
 # ``message.received`` examples from Linq's v3 webhook reference.
@@ -298,9 +328,8 @@ class NormalizeInboundTest(unittest.TestCase):
         self.assertEqual(new["message"]["id"], old["message"]["id"])  # dedup key
         self.assertEqual(new["message"]["parts"], old["message"]["parts"])
         self.assertEqual(signing.extract_text(new["message"]["parts"]), "Hello!")
-        for key in ("chat_id", "from", "is_from_me", "received_at", "service"):
+        for key in ("chat_id", "is_group", "from", "is_from_me", "received_at", "service"):
             self.assertEqual(new[key], old[key], key)
-        self.assertEqual(signing.is_group_chat(new), signing.is_group_chat(old))
 
     def test_2026_02_03_reply_and_outbound(self):
         data = dict(
@@ -312,7 +341,7 @@ class NormalizeInboundTest(unittest.TestCase):
         data["chat"] = chat
         normalized = signing.normalize_inbound(dict(RECEIVED_2026_02_03, data=data))
         self.assertTrue(normalized["is_from_me"])
-        self.assertTrue(signing.is_group_chat(normalized))
+        self.assertTrue(normalized["is_group"])
         self.assertEqual(
             normalized["message"]["reply_to"]["message_id"],
             "11111111-1111-1111-1111-111111111111",

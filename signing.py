@@ -22,9 +22,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import time
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 # Reject deliveries whose timestamp drifts more than this from now (replay
 # protection).  Matches Photon/BlueBubbles' 5-minute window.
@@ -49,12 +52,15 @@ def coerce_port(value: Any, default: int) -> int:
 
 
 def coerce_bool(value: Any, default: bool = False) -> bool:
-    """Parse the truthy strings Hermes accepts in env/config."""
+    """Parse the yes/no strings Hermes accepts in env/config; anything else is the default."""
     if value is None:
         return default
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in {"true", "1", "yes", "on"}
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    return False if text in {"false", "0", "no", "off"} else default
 
 
 def verify_signature(
@@ -95,44 +101,62 @@ def verify_signature(
 def compile_mention_patterns(raw: Any) -> "list[re.Pattern]":
     """Compile group-mention wake words from config/env.
 
-    ``raw`` may be a list (config or env JSON), a string (env var: a JSON
-    list, or comma/newline-separated), or ``None`` (use Hermes defaults).
-    Mirrors the Photon/BlueBubbles implementations so every iMessage channel
-    accepts the same configuration shapes.
+    ``raw`` may be a list, a string (a JSON list, or patterns separated by commas
+    or newlines) or ``None`` (use Hermes defaults), as in the Photon and
+    BlueBubbles channels.
     """
+    patterns: list = []
     if raw is None:
-        patterns: list = list(DEFAULT_MENTION_PATTERNS)
+        patterns = list(DEFAULT_MENTION_PATTERNS)
     elif isinstance(raw, str):
-        text = raw.strip()
-        try:
-            loaded = json.loads(text) if text else []
-        except Exception:
-            loaded = None
-        if isinstance(loaded, list):
+        loaded = _json_list(raw)
+        if loaded is not None:
             patterns = loaded
         else:
-            patterns = [
-                part.strip()
-                for line in text.splitlines()
-                for part in line.split(",")
-            ]
-    elif isinstance(raw, list):
-        patterns = raw
+            for line in raw.splitlines():
+                # A comma can also be part of a regex, as in "hermes[:,]?".
+                pieces = [piece.strip() for piece in line.split(",") if piece.strip()]
+                patterns += pieces if all(map(_compile_mention_pattern, pieces)) else [line.strip()]
     else:
-        patterns = [raw]
+        patterns = raw if isinstance(raw, list) else [raw]
 
     compiled: "list[re.Pattern]" = []
     for pattern in patterns:
         token = str(pattern).strip()
         if not token:
             continue
-        try:
-            compiled.append(re.compile(token, re.IGNORECASE))
-        except re.error:
-            # Skip invalid patterns rather than crashing the adapter; the
-            # adapter logs these at warning level when it compiles them.
-            continue
+        usable = _compile_mention_pattern(token)
+        if usable is None:
+            logger.warning("[linq] ignoring mention pattern %r: it is invalid or matches any text", token)
+        else:
+            compiled.append(usable)
     return compiled
+
+
+def _compile_mention_pattern(token: str) -> "Optional[re.Pattern]":
+    try:
+        pattern = re.compile(token, re.IGNORECASE)
+    except re.error:
+        return None
+    return None if pattern.search("") else pattern
+
+
+def parse_allowlist(raw: Any) -> "set[str]":
+    """Read an allowlist in the shapes Hermes accepts: a list, a JSON list, or comma-separated text."""
+    names = (_json_list(raw) if isinstance(raw, str) else None) or raw
+    if names is None:
+        return set()
+    if not isinstance(names, (list, tuple, set)):
+        names = str(names).split(",")
+    return {str(name).strip() for name in names} - {""}
+
+
+def _json_list(text: str) -> Optional[list]:
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        return None
+    return loaded if isinstance(loaded, list) else None
 
 
 def message_matches_mention(text: str, patterns: "list[re.Pattern]") -> bool:
@@ -188,27 +212,34 @@ def extract_media(parts: list) -> "list[dict]":
     return out
 
 
-def is_group_chat(data: dict) -> bool:
-    """Heuristically classify an inbound Linq message as group vs. direct.
+def mentions_me(parts: list) -> bool:
+    """Whether a text part mentions the Linq number that received the message."""
+    return any(m.get("is_me") is True for part in parts or [] for m in _mentions(part))
 
-    Linq's Blue v3 ``message.received`` payload does not (in the documented
-    shape we mirror from the OpenClaw channel) carry an explicit chat-type
-    discriminator, so we look at the fields a group delivery is known to add:
-    an ``is_group`` flag, a ``group_id``/``group_name``, or a ``participants``
-    list with more than two members.  Everything else is treated as a DM.
 
-    NOTE: confirm against a live Linq group webhook and tighten if the real
-    payload exposes a first-class type field.
+def strip_own_mention(parts: list) -> list:
+    """Drop the agent's own mention from the start, so that "@Agent /status" is a command.
+
+    A mention elsewhere stays, because the sentence needs it.
     """
-    if coerce_bool(data.get("is_group")):
-        return True
-    if data.get("group_id") or data.get("group_name"):
-        return True
-    participants = data.get("participants")
-    if isinstance(participants, list) and len(participants) > 2:
-        return True
-    chat_type = str(data.get("chat_type") or "").lower()
-    return chat_type in {"group", "groupchat", "group_chat"}
+    for index, part in enumerate(parts or []):
+        for mention in _mentions(part):
+            span = mention.get("range")
+            if mention.get("is_me") is True and isinstance(span, list) and len(span) == 2 and span[0] == 0:
+                # Linq counts in UTF-16 code units.
+                rest = str(part.get("value") or "").encode("utf-16-le")[span[1] * 2 :]
+                text = rest.decode("utf-16-le", "ignore").lstrip(" ,:-")
+                if text:
+                    return parts[:index] + [dict(part, value=text)] + parts[index + 1 :]
+        if isinstance(part, dict) and part.get("type") == "text":
+            break
+    return parts
+
+
+def _mentions(part: Any) -> "list[dict]":
+    if not isinstance(part, dict) or part.get("type") != "text":
+        return []
+    return [m for m in part.get("mentions") or [] if isinstance(m, dict)]
 
 
 # Webhook payload versions.  Linq picks the version per subscription (the
