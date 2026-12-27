@@ -207,8 +207,7 @@ class LinqClient:
 
     async def list_phone_numbers(self, *, timeout: Optional[float] = None) -> List[str]:
         """Return the account's Linq phone numbers."""
-        data = await self._get("/phone_numbers", timeout=timeout)
-        numbers = data.get("phone_numbers") or []
+        numbers = await self._get_list("/phone_numbers", "phone_numbers", timeout=timeout)
         return [str(n.get("phone_number")) for n in numbers if isinstance(n, dict) and n.get("phone_number")]
 
     async def get_chat(self, chat_id: str) -> Dict[str, Any]:
@@ -217,14 +216,21 @@ class LinqClient:
     async def sent_in_thread(self, message_id: str) -> bool:
         """Whether this number sent any of the last 100 messages in the thread of ``message_id``."""
         try:
-            thread = await self._get(
-                f"/messages/{_quote(message_id)}/thread", params={"limit": 100, "order": "desc"}
+            messages = await self._get_list(
+                f"/messages/{_quote(message_id)}/thread", "messages", params={"limit": 100, "order": "desc"}
             )
         except LinqApiError as exc:
             if exc.status == 404:
                 return False
             raise
-        return any(m.get("is_from_me") is True for m in thread.get("messages") or [])
+        return any(m.get("is_from_me") is True for m in messages if isinstance(m, dict))
+
+    async def _get_list(self, path: str, key: str, **options: Any) -> list:
+        """GET a list. An answer without one is an error, because an empty list would look like a real answer."""
+        items = (await self._get(path, **options)).get(key)
+        if not isinstance(items, list):
+            raise RuntimeError(f"Linq API sent no {key}")
+        return items
 
     async def _get(
         self, path: str, *, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None

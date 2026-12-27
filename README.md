@@ -164,7 +164,7 @@ are true:
   pairing you approve to it, which also lets them use the agent in groups.
 - **The message is for the agent**: an iMessage mention of its number, a wake
   word ("hermes", or your `mention_patterns`), or a reply in a thread where the
-  agent wrote. Set `require_mention: false` to answer everything these people
+  agent wrote one of the last 100 messages. Set `require_mention: false` to answer everything these people
   write.
 
 It never answers another number of the same Linq account.

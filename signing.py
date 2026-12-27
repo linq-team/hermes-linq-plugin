@@ -98,6 +98,15 @@ def verify_signature(
         return False
 
 
+# One of several patterns separated by commas. A comma inside brackets belongs to
+# the pattern, as in "hermes[:,]?".
+_PATTERN_IN_LIST = re.compile(r"(?:\\.|\[(?:\\.|[^\]\\])*\]|\([^()]*\)|\{[^{}]*\}|[^,])+")
+
+# What people put between the agent's name and their message. Punctuation that
+# starts the message stays, as in "-5 plus 3".
+_AFTER_NAME = re.compile(r"(?:[,:]|\s*[,:-](?=\s))?\s*")
+
+
 def compile_mention_patterns(raw: Any) -> "list[re.Pattern]":
     """Compile group-mention wake words from config/env.
 
@@ -114,9 +123,7 @@ def compile_mention_patterns(raw: Any) -> "list[re.Pattern]":
             patterns = loaded
         else:
             for line in raw.splitlines():
-                # A comma can also be part of a regex, as in "hermes[:,]?".
-                pieces = [piece.strip() for piece in line.split(",") if piece.strip()]
-                patterns += pieces if all(map(_compile_mention_pattern, pieces)) else [line.strip()]
+                patterns += _PATTERN_IN_LIST.findall(line)
     else:
         patterns = raw if isinstance(raw, list) else [raw]
 
@@ -177,7 +184,7 @@ def clean_mention_text(text: str, patterns: "list[re.Pattern]") -> str:
     for pattern in patterns:
         match = pattern.match(stripped)
         if match:
-            cleaned = stripped[match.end():].lstrip(" ,:-")
+            cleaned = stripped[_AFTER_NAME.match(stripped, match.end()).end():]
             return cleaned or text
     return text
 
@@ -228,9 +235,12 @@ def strip_own_mention(parts: list) -> list:
             if mention.get("is_me") is True and isinstance(span, list) and len(span) == 2 and span[0] == 0:
                 # Linq counts in UTF-16 code units.
                 rest = str(part.get("value") or "").encode("utf-16-le")[span[1] * 2 :]
-                text = rest.decode("utf-16-le", "ignore").lstrip(" ,:-")
+                text = rest.decode("utf-16-le", "ignore")
+                text = text[_AFTER_NAME.match(text).end() :]
                 if text:
                     return parts[:index] + [dict(part, value=text)] + parts[index + 1 :]
+                if extract_text(parts[index + 1 :]).strip():
+                    return parts[:index] + parts[index + 1 :]
         if isinstance(part, dict) and part.get("type") == "text":
             break
     return parts

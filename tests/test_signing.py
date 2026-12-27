@@ -169,6 +169,27 @@ class ParsingTest(unittest.TestCase):
             self.assertFalse(matches(raw, "lunch at noon?"), raw)
         self.assertTrue(matches("hermes, jarvis", "jarvis hi"))
         self.assertFalse(matches(["x?", "("], "lunch"))
+        for raw in ("hermes,jarvis[:,]?", "(,hermes,jarvis", "hermes, jarvis{1,2}", "(hermes|a,b),jarvis", r"a\,b,hermes,jarvis"):
+            self.assertTrue(matches(raw, "Hermes hi"), raw)
+            self.assertTrue(matches(raw, "Jarvis hi"), raw)
+            self.assertFalse(matches(raw, "lunch"), raw)
+
+    def test_only_the_separator_after_a_name_is_dropped(self):
+        pats = signing.compile_mention_patterns(None)
+        for after, rest in {
+            " hi": "hi", ", hi": "hi", ": hi": "hi", " - hi": "hi", ",hi": "hi", " -5 plus 3": "-5 plus 3",
+            ", -5 plus 3": "-5 plus 3", " :) hi": ":) hi",
+        }.items():
+            self.assertEqual(signing.clean_mention_text("hermes" + after, pats), rest)
+            mention = {"is_me": True, "range": [0, 6]}
+            part = {"type": "text", "value": "hermes" + after, "mentions": [mention]}
+            self.assertEqual(signing.extract_text(signing.strip_own_mention([part])), rest)
+
+    def test_a_command_in_the_part_after_the_mention(self):
+        mention = {"type": "text", "value": "Agent", "mentions": [{"is_me": True, "range": [0, 5]}]}
+        command = {"type": "text", "value": "/status"}
+        self.assertEqual(signing.strip_own_mention([mention, command]), [command])
+        self.assertEqual(signing.strip_own_mention([mention]), [mention])
 
     def test_allowlist_shapes(self):
         people = {"+12025550001", "+12025550002"}

@@ -78,6 +78,14 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
                 await self.client.send_message("c", text="hi")
             self.assertIsNone(raised.exception.retry_after)
 
+    async def test_an_unreadable_list_is_an_error(self):
+        for answer in (httpx.Response(200, text="<html>"), httpx.Response(200, json={"messages": None})):
+            self.answers = [answer, answer]
+            with self.assertRaises(RuntimeError):
+                await self.client.list_phone_numbers()
+            with self.assertRaises(RuntimeError):
+                await self.client.sent_in_thread("m")
+
     async def test_typing_is_tried_once(self):
         self.answers = [httpx.ConnectError("down")]
         self.assertFalse(await self.client.start_typing("c"))
