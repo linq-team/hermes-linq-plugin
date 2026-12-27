@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +52,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.platforms.helpers import MessageDeduplicator, authorization_ready
 
 from . import auth as linq_auth
 from . import signing
@@ -70,12 +72,16 @@ _DEFAULT_WEBHOOK_BIND = "0.0.0.0"
 _MAX_MESSAGE_LENGTH = 8000
 
 # Dedup parameters — Linq retries deliveries, so we WILL see a message.id more
-# than once.  Keep a generous buffer pruned by age.
+# than once.
 _DEDUP_MAX_SIZE = 4000
 _DEDUP_WINDOW_SECONDS = 48 * 3600
 
 # Inbound media MIME prefixes we download to a local path for vision tooling.
 _IMAGE_PREFIXES = ("image/",)
+
+# Linq shows a typing indicator for about 85 seconds.  Hermes asks for one every
+# two seconds, so most of those calls are skipped.
+_TYPING_REFRESH_SECONDS = 60
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +129,8 @@ class LinqAdapter(BasePlatformAdapter):
     """Inbound: signed webhook on aiohttp. Outbound: direct Linq REST API."""
 
     MAX_MESSAGE_LENGTH = _MAX_MESSAGE_LENGTH
+    SUPPORTS_MESSAGE_EDITING = False
+    splits_long_messages = True
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("linq"))
@@ -170,8 +178,8 @@ class LinqAdapter(BasePlatformAdapter):
             or ""
         )
 
-        # Send read receipts + typing indicators on inbound (default on, as
-        # with the BlueBubbles channel's send_read_receipts).
+        # Send read receipts on inbound (default on, as with the BlueBubbles
+        # channel's send_read_receipts).
         _srr = extra.get("send_read_receipts")
         if _srr is None:
             _srr = os.getenv("LINQ_SEND_READ_RECEIPTS")
@@ -191,25 +199,37 @@ class LinqAdapter(BasePlatformAdapter):
         # Runtime state.
         self._runner: "Optional[web.AppRunner]" = None
         self._client: Optional[LinqClient] = None
-        self._seen_messages: Dict[str, float] = {}
+        self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
+        self._handling: "set[str]" = set()
+        self._typing_since: Dict[str, float] = {}
+        self._read_receipts: "set[asyncio.Task]" = set()
 
     # -- Connection lifecycle ---------------------------------------------
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:  # noqa: ARG002 - Hermes passes it
         if not AIOHTTP_AVAILABLE:
             self._set_fatal_error(
-                "MISSING_DEP", "aiohttp not installed. Run: pip install aiohttp", retryable=False
+                "MISSING_DEP", "aiohttp is missing. Hermes 1.1.1 and later include it", retryable=False
             )
             return False
         if not HTTPX_AVAILABLE:
             self._set_fatal_error(
-                "MISSING_DEP", "httpx not installed. Run: pip install httpx", retryable=False
+                "MISSING_DEP", "httpx is missing. Hermes 1.1.1 and later include it", retryable=False
             )
             return False
         if not self._token:
             self._set_fatal_error(
                 "MISSING_CREDENTIALS",
                 "LINQ_API_TOKEN is required. Run: hermes linq setup",
+                retryable=False,
+            )
+            return False
+        if not self._webhook_secret:
+            # Without it, anyone who finds the webhook URL can pose as an allowed sender.
+            self._set_fatal_error(
+                "MISSING_CREDENTIALS",
+                "LINQ_WEBHOOK_SECRET is required. Set it to the signing secret of "
+                "your webhook in the Linq dashboard.",
                 retryable=False,
             )
             return False
@@ -225,13 +245,6 @@ class LinqAdapter(BasePlatformAdapter):
             return False
 
         self._client = LinqClient(self._token, api_base=self._api_base)
-
-        if not self._webhook_secret:
-            logger.warning(
-                "[linq] LINQ_WEBHOOK_SECRET unset — accepting unsigned webhook "
-                "deliveries. Set the signing secret from your Linq dashboard to "
-                "enable HMAC verification."
-            )
         self._mark_connected()
         logger.info(
             "[linq] connected — webhook at %s:%d%s (outbound via %s)",
@@ -267,17 +280,14 @@ class LinqAdapter(BasePlatformAdapter):
 
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         body = await request.read()
-        if self._webhook_secret:
-            ts = request.headers.get("X-Webhook-Timestamp", "")
-            sig = request.headers.get("X-Webhook-Signature", "")
-            if not signing.verify_signature(
-                body=body,
-                timestamp_header=ts,
-                signature_header=sig,
-                signing_secret=self._webhook_secret,
-            ):
-                logger.warning("[linq] rejected webhook with bad signature")
-                return web.Response(status=401, text="invalid signature")
+        if not signing.verify_signature(
+            body=body,
+            timestamp_header=request.headers.get("X-Webhook-Timestamp", ""),
+            signature_header=request.headers.get("X-Webhook-Signature", ""),
+            signing_secret=self._webhook_secret,
+        ):
+            logger.warning("[linq] rejected webhook with bad signature")
+            return web.Response(status=401, text="invalid signature")
 
         import json
 
@@ -314,28 +324,26 @@ class LinqAdapter(BasePlatformAdapter):
         msg_id = message.get("id")
         if not msg_id:
             return web.Response(status=400, text="missing message.id")
-        if self._is_duplicate(msg_id):
+        if msg_id in self._handling:
+            # Linq gave up waiting for our first answer.  That attempt can still
+            # fail, so don't accept the message yet.
+            return web.Response(status=503, text="in progress")
+        if self._dedup.is_duplicate(msg_id):
             return web.Response(text="ok (dup)")
 
+        self._handling.add(msg_id)
         try:
             await self._dispatch_inbound(data, raw=payload.get("data") or {})
-        except Exception:
+        except BaseException as exc:
+            # Forget the id and fail, so that Linq delivers the message again.
+            self._dedup.discard(msg_id)
+            if not isinstance(exc, Exception):
+                raise
             logger.exception("[linq] inbound dispatch failed")
-            # 200 anyway — we own the dedup; failing here would make Linq retry
-            # the same id we've already recorded.
+            return web.Response(status=500, text="dispatch failed")
+        finally:
+            self._handling.discard(msg_id)
         return web.Response(text="ok")
-
-    def _is_duplicate(self, msg_id: str) -> bool:
-        import time
-
-        now = time.time()
-        if len(self._seen_messages) > _DEDUP_MAX_SIZE:
-            cutoff = now - _DEDUP_WINDOW_SECONDS
-            self._seen_messages = {k: v for k, v in self._seen_messages.items() if v > cutoff}
-        if msg_id in self._seen_messages:
-            return True
-        self._seen_messages[msg_id] = now
-        return False
 
     async def _dispatch_inbound(self, data: Dict[str, Any], raw: Optional[Dict[str, Any]] = None) -> None:
         """Handle a ``message.received`` ``data`` dict in the 2025-01-01 layout.
@@ -380,10 +388,16 @@ class LinqAdapter(BasePlatformAdapter):
                 return
             text = signing.clean_mention_text(text, self._mention_patterns)
 
-        # Read receipt + typing indicator (best-effort, fire-and-forget).
-        if self._send_read_receipts and self._client is not None:
-            asyncio.create_task(self._client.mark_read(chat_id))
-            asyncio.create_task(self._client.start_typing(chat_id))
+        # A stranger must not see that the message was read, or make us download
+        # files.  Their message still goes to Hermes, which may offer pairing.
+        await authorization_ready(self)
+        allowed = self._is_sender_authorized(sender, chat_type, chat_id) is True
+
+        # Read receipt (best-effort, fire-and-forget).
+        if allowed and self._send_read_receipts and self._client is not None:
+            task = asyncio.create_task(self._client.mark_read(chat_id))
+            self._read_receipts.add(task)
+            task.add_done_callback(self._read_receipts.discard)
 
         # Download image attachments to a local path so the vision tools can
         # read them.  Non-image media is noted inline (the agent at least
@@ -392,7 +406,7 @@ class LinqAdapter(BasePlatformAdapter):
         media_types: List[str] = []
         mtype = MessageType.TEXT
         if media:
-            mtype, extra_note = await self._ingest_media(media, media_urls, media_types)
+            mtype, extra_note = await self._ingest_media(media, media_urls, media_types, download=allowed)
             if extra_note:
                 text = f"{text}\n{extra_note}" if text else extra_note
 
@@ -435,6 +449,8 @@ class LinqAdapter(BasePlatformAdapter):
         media: List[Dict[str, Any]],
         media_urls: List[str],
         media_types: List[str],
+        *,
+        download: bool,
     ) -> "tuple[MessageType, str]":
         """Download image attachments locally; note the rest inline.
 
@@ -447,7 +463,7 @@ class LinqAdapter(BasePlatformAdapter):
             mime = (item.get("mime_type") or "").lower()
             if not url:
                 continue
-            if any(mime.startswith(p) for p in _IMAGE_PREFIXES):
+            if download and any(mime.startswith(p) for p in _IMAGE_PREFIXES):
                 try:
                     from gateway.platforms.base import cache_image_from_url
 
@@ -474,17 +490,26 @@ class LinqAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if self._client is None:
             return SendResult(success=False, error="Linq adapter not connected")
-        text = content or ""
-        if len(text) > self.MAX_MESSAGE_LENGTH:
-            logger.warning(
-                "[linq] truncating outbound from %d to %d chars", len(text), self.MAX_MESSAGE_LENGTH
-            )
-            text = text[: self.MAX_MESSAGE_LENGTH]
-        try:
-            result = await self._client.send_message(chat_id, text=text, reply_to_message_id=reply_to)
-        except Exception as exc:
-            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        result: Dict[str, str] = {}
+        for index, text in enumerate(self.truncate_message(content or "", self.MAX_MESSAGE_LENGTH)):
+            try:
+                result = await self._client.send_message(chat_id, text=text, reply_to_message_id=reply_to)
+            except Exception as exc:
+                logger.error("[linq] send failed: %s: %s", type(exc).__name__, exc)
+                return SendResult(
+                    success=False,
+                    error=f"{type(exc).__name__}: {exc}",
+                    raw_response={"partial_overflow": True} if index else None,
+                    retry_after=getattr(exc, "retry_after", None),
+                )
+        self._typing_since.pop(chat_id, None)  # the message ended the typing indicator
         return SendResult(success=True, message_id=result.get("message_id"))
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        # LinqClient has already retried, with one idempotency key.  Hermes would
+        # send the text again as a new message, and the person could get it twice.
+        # Only a rate limit is sure to mean that nothing was sent.
+        return result.retry_after is None
 
     async def send_image(
         self,
@@ -503,7 +528,13 @@ class LinqAdapter(BasePlatformAdapter):
                 chat_id, text=caption or None, media_url=image_url, reply_to_message_id=reply_to
             )
         except Exception as exc:
-            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+            logger.error("[linq] image send failed: %s: %s", type(exc).__name__, exc)
+            return SendResult(
+                success=False,
+                error=f"{type(exc).__name__}: {exc}",
+                retry_after=getattr(exc, "retry_after", None),
+            )
+        self._typing_since.pop(chat_id, None)
         return SendResult(success=True, message_id=result.get("message_id"))
 
     async def send_animation(
@@ -518,12 +549,16 @@ class LinqAdapter(BasePlatformAdapter):
         return await self.send_image(chat_id, animation_url, caption, reply_to, metadata)
 
     async def send_typing(self, chat_id: str, metadata: Any = None) -> None:
-        if self._client is None:
+        now = time.monotonic()
+        since = self._typing_since.get(chat_id)
+        if self._client is None or (since is not None and now - since < _TYPING_REFRESH_SECONDS):
             return
-        try:
-            await self._client.start_typing(chat_id)
-        except Exception as exc:
-            logger.debug("[linq] send_typing failed: %s", exc)
+        self._typing_since[chat_id] = now  # before the call, which Hermes may cancel
+        await self._client.start_typing(chat_id)
+
+    async def stop_typing(self, chat_id: str) -> None:
+        if self._typing_since.pop(chat_id, None) is not None and self._client is not None:
+            await self._client.stop_typing(chat_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         """Linq chat ids are opaque tokens; surface what we have.
@@ -544,11 +579,6 @@ def _redact(value: Any) -> str:
     if len(s) <= 2:
         return "***"
     return "***" + s[-2:]
-
-
-def _is_retryable(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return any(token in text for token in ("connecterror", "connectionerror", "connecttimeout"))
 
 
 # ---------------------------------------------------------------------------
@@ -575,8 +605,10 @@ async def _standalone_send(
     last_id: Optional[str] = None
     try:
         async with LinqClient(token, api_base=api_base) as client:
-            if message:
-                result = await client.send_message(chat_id, text=message[:_MAX_MESSAGE_LENGTH])
+            for text in LinqAdapter.truncate_message(message or "", _MAX_MESSAGE_LENGTH):
+                if not text:
+                    continue
+                result = await client.send_message(chat_id, text=text)
                 last_id = result.get("message_id")
             # Local media files can't be forwarded: Linq sends media by public
             # URL, not multipart upload.  Note the omission rather than failing
@@ -617,6 +649,8 @@ def register(ctx) -> None:
         standalone_sender_fn=_standalone_send,
         allowed_users_env="LINQ_ALLOWED_USERS",
         allow_all_env="LINQ_ALLOW_ALL_USERS",
+        # With an allowlist, a stranger gets no answer at all, not a pairing code.
+        allowlist_suppresses_pairing=True,
         max_message_length=_MAX_MESSAGE_LENGTH,
         emoji="💬",
         # iMessage carries E.164 phone numbers — treat session descriptions as

@@ -26,31 +26,11 @@ direct `httpx` call.
 
 ## Installation
 
-### Option A — drop-in plugin directory
-
-Copy this directory to `~/.hermes/plugins/linq/` (or a project-local
-`.hermes/plugins/linq/`), then enable it:
-
 ```bash
-hermes plugins enable linq-platform
+hermes plugins install linq-team/hermes-linq-plugin --enable
 ```
 
-The webhook listener needs `aiohttp`, which is an *optional* Hermes
-dependency (it ships with the `hermes-agent[messaging]` extra, not the
-core install). If `hermes linq status` reports a missing dependency:
-
-```bash
-pip install aiohttp
-```
-
-### Option B — pip install
-
-```bash
-pip install hermes-linq-plugin
-hermes plugins enable linq-platform
-```
-
-Hermes discovers it through the `hermes_agent.plugins` entry point.
+Tested on Hermes 1.1.1, which already includes the packages the plugin needs.
 
 ## Setup
 
@@ -89,18 +69,26 @@ payload. We recommend keeping `?version=2026-02-03` on the URL: without it,
 Linq uses the latest version at the time the subscription is created, so
 recreating a subscription later could switch its payload format.
 
-Then export the signing secret the dashboard gives you so deliveries are
-verified:
+Then add the signing secret the dashboard gives you, and the people who may
+text the agent, to `~/.hermes/.env`:
 
 ```bash
-export LINQ_WEBHOOK_SECRET=<secret-from-linq-dashboard>
+LINQ_WEBHOOK_SECRET=<secret-from-linq-dashboard>
+LINQ_ALLOWED_USERS=+15551234567,+15557654321
 ```
+
+The adapter doesn't start without the secret, because anyone who finds the
+webhook URL could then pose as an allowed sender.
 
 ### Start the gateway
 
 ```bash
-hermes gateway start --platform linq
+hermes gateway run
 ```
+
+Until there is a home channel, the place for cron results and notices, Hermes
+texts each new person a note about it. Text `/sethome` to the agent to set one,
+or set `LINQ_HOME_CHANNEL`.
 
 Verify any time with:
 
@@ -135,12 +123,12 @@ platforms:
 |---|---|---|
 | `LINQ_API_TOKEN` | — | **Required.** Linq partner API bearer token |
 | `LINQ_FROM_PHONE` | — | Pin a multi-number account to one Linq line (E.164) |
-| `LINQ_WEBHOOK_SECRET` | — | HMAC-SHA256 secret for inbound webhook verification |
+| `LINQ_WEBHOOK_SECRET` | — | **Required.** Signing secret of your webhook in the Linq dashboard |
 | `LINQ_WEBHOOK_PORT` | `8790` | Local webhook listener port |
 | `LINQ_WEBHOOK_PATH` | `/linq/webhook` | Local webhook listener path |
 | `LINQ_WEBHOOK_BIND` | `0.0.0.0` | Webhook listener bind address |
 | `LINQ_API_BASE` | `https://api.linqapp.com/api/partner/v3` | Linq API base URL |
-| `LINQ_SEND_READ_RECEIPTS` | `true` | Send read receipts + typing on inbound |
+| `LINQ_SEND_READ_RECEIPTS` | `true` | Send read receipts to allowed senders |
 | `LINQ_ALLOWED_USERS` | — | Comma-separated allowlist of E.164 senders |
 | `LINQ_ALLOW_ALL_USERS` | `false` | Allow any sender (dev only) |
 | `LINQ_REQUIRE_MENTION` | `false` | Gate group chats on a wake word |
@@ -149,14 +137,14 @@ platforms:
 
 ## Authorization
 
-The gateway denies unknown senders by default. Authorize them one of two ways
-(same model as every Hermes platform):
+The gateway denies unknown senders by default. Authorize them one of two ways:
 
-1. **DM pairing** — a new sender gets a code; approve it:
+1. **Allowlist** — set `LINQ_ALLOWED_USERS=+15551234567,+15557654321`. Anyone
+   else gets no reply, read receipt or typing indicator.
+2. **DM pairing** — with no allowlist, a new sender gets a code. Approve it:
    ```bash
    hermes pairing approve linq <CODE>
    ```
-2. **Pre-authorize** — `export LINQ_ALLOWED_USERS=+15551234567,+15557654321`
 
 Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 
@@ -164,7 +152,7 @@ Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 
 - Real iMessage blue bubbles via the Linq API — no Mac
 - Inbound via HMAC-SHA256 signed webhooks (replay-protected, 5-min drift window)
-- At-least-once delivery dedup on `message.id`
+- Repeated webhooks are answered once, and a retried send arrives once
 - Outbound text + media-by-URL, typing indicators, read receipts
 - Inbound image attachments downloaded locally for the vision tools
 - Group-chat mention gating (parity with the Photon / BlueBubbles channels)

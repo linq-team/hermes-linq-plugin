@@ -99,12 +99,16 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     print("        iMessages reach this gateway:")
     print(f"        hermes linq webhook show --public-url https://YOUR-PUBLIC-HOST")
     print("  Then start the gateway:")
-    print("        hermes gateway start --platform linq")
+    print("        hermes gateway run")
     return 0
 
 
 def _cmd_status(_args: argparse.Namespace) -> int:
     linq_auth.print_credential_summary(print)
+    if os.getenv("LINQ_WEBHOOK_SECRET"):
+        print("  webhook secret       : ✓ set")
+    else:
+        print("  webhook secret       : ✗ LINQ_WEBHOOK_SECRET is not set (required, here or in config.yaml)")
     return _cmd_probe(_args)
 
 
@@ -145,9 +149,9 @@ def _cmd_webhook(args: argparse.Namespace) -> int:
     print(f"  Register this URL in your Linq dashboard:")
     print(f"      {url}")
     print()
-    print("  Then export the signing secret your dashboard shows so the adapter")
-    print("  can verify deliveries:")
-    print("      export LINQ_WEBHOOK_SECRET=<secret-from-linq-dashboard>")
+    print("  Then add the signing secret your dashboard shows to ~/.hermes/.env.")
+    print("  The adapter doesn't start without it:")
+    print("      LINQ_WEBHOOK_SECRET=<secret-from-linq-dashboard>")
     return 0
 
 
