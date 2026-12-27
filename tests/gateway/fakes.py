@@ -112,13 +112,18 @@ class Fakes:
         return 404, {"error": "no such call"}
 
     def _send(self, chat, message):
+        for part in message["parts"] or [{}]:
+            if not part.get({"text": "value", "media": "url"}.get(part.get("type"))):
+                return 400, {"error": "a part must be text with a value or media with a url"}
+        replied_to = (message.get("reply_to") or {}).get("message_id")
+        if replied_to and replied_to not in self._threads:
+            return 404, {"error": "no such message to reply to"}
         text = "".join(part.get("value", "") for part in message["parts"])
         key = (chat, message.get("idempotency_key") or uuid.uuid4())
         with self._lock:
             if key not in self._keys:
                 self._keys[key] = str(uuid.uuid4())
                 self.sent.append({"chat": chat, "text": text})
-                replied_to = (message.get("reply_to") or {}).get("message_id")
                 thread = self._threads.get(replied_to, [])
                 thread.append({"id": self._keys[key], "chat_id": chat, "is_from_me": True})
                 self._threads[self._keys[key]] = thread

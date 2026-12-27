@@ -26,7 +26,7 @@ docker run --rm --user hermes --cap-drop ALL --security-opt no-new-privileges --
     hermes --version
     if [ -z "$1" ]; then
       # Here every unit test can run, also the ones that need Hermes.
-      (unset HERMES_HOME; PYTHONPATH=/opt/hermes "$HERMES_PYTHON" -m unittest discover -s tests) || exit 1
+      (unset HERMES_HOME; HERMES_REQUIRED=1 PYTHONPATH=/opt/hermes "$HERMES_PYTHON" -m unittest discover -s tests) || exit 1
     fi
     exec "$HERMES_PYTHON" tests/gateway/test_gateway.py -v ${1:+-k "$1"}
   ' sh "$only"

@@ -14,6 +14,8 @@ try:
     from gateway.config import PlatformConfig
     from gateway.platform_registry import PlatformEntry, platform_registry
 except ImportError:
+    if os.environ.get("HERMES_REQUIRED"):
+        raise
     PlatformConfig = None
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

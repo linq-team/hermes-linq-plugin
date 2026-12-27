@@ -220,12 +220,12 @@ class LinqAdapter(BasePlatformAdapter):
     async def connect(self, *, is_reconnect: bool = False) -> bool:  # noqa: ARG002 - Hermes passes it
         if not AIOHTTP_AVAILABLE:
             self._set_fatal_error(
-                "MISSING_DEP", "aiohttp is missing. Hermes 1.1.1 and later include it", retryable=False
+                "MISSING_DEP", "aiohttp is missing. Hermes 1.0.8 and later include it", retryable=False
             )
             return False
         if not HTTPX_AVAILABLE:
             self._set_fatal_error(
-                "MISSING_DEP", "httpx is missing. Hermes 1.1.1 and later include it", retryable=False
+                "MISSING_DEP", "httpx is missing. Hermes 1.0.8 and later include it", retryable=False
             )
             return False
         if not self._token:

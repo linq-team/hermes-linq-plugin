@@ -185,6 +185,7 @@ class GatewayTest(unittest.TestCase):
         self.wait_for_reply(group, mention)
         wake_word, _ = self.text(group, ben, "Hermes, hi")
         self.wait_for_reply(group, wake_word)
+        self.settle()
         self.assertEqual(self.sent_to(group), [f"Reply to {mention}", f"Reply to {wake_word}"])
 
     def test_a_group_reply_in_a_thread_with_the_agent_is_answered(self):
@@ -195,6 +196,8 @@ class GatewayTest(unittest.TestCase):
         # The thread starts with Ann's message, so Ben's reply points at that one.
         second, _ = self.text(group, ben, "And me?", reply_to=first_id)
         self.wait_for_reply(group, second)
+        self.settle()
+        self.assertEqual(self.sent_to(group), [f"Reply to {first}", f"Reply to {second}"])
 
     def test_a_group_ignores_a_stranger_and_the_accounts_own_numbers(self):
         for sender in (STRANGER, OTHER_LINE):

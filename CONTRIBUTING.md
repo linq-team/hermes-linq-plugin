@@ -4,7 +4,7 @@ You don't need a Linq account, a phone or any keys to work on this plugin. The t
 
 ## Set up
 
-You need Python 3.11 or newer, and Docker for the tests that need Hermes. There is nothing to install.
+You need Python 3.11 or newer, and Docker for the tests that need Hermes. The plugin has no packages to install.
 
 ## Test your change
 
@@ -12,7 +12,7 @@ You need Python 3.11 or newer, and Docker for the tests that need Hermes. There 
 | --- | --- | --- |
 | `python3 -m unittest discover -s tests` | The unit tests that don't need Hermes. The others are skipped | seconds |
 | `tests/run.sh` | Everything, in Hermes' own Docker image: all unit tests, and the plugin in a running Hermes gateway | about a minute, after the first download of 1.4 GB |
-| `pipx run ruff check .` | Lint | seconds |
+| `pipx run ruff==0.17.8 check .` | Lint. It needs [pipx](https://pipx.pypa.io) | seconds |
 
 `tests/run.sh minimum` uses the oldest Hermes the plugin supports, `tests/run.sh latest` the newest release, and `tests/run.sh 1.1.0` that version. While you work on one behavior, run only the gateway tests whose name contains some text:
 
@@ -40,7 +40,7 @@ This repository is public. Don't put real phone numbers, messages, tokens or web
 
 ## For maintainers
 
-- The checks also run every night on the newest Hermes release. When only that job fails, Hermes changed and not the plugin.
+- The checks also run every night on the newest Hermes release. When only that job fails, Hermes changed and not the plugin. GitHub turns this run off when the repository is quiet for 60 days. Turn it on again in the Actions tab.
 - When you move to a newer Hermes, change `pinned` in `tests/run.sh`. The oldest supported version is `requires_hermes` in `plugin.yaml`. The checks read it there, and an older Hermes refuses to load the plugin. Change the README too.
 - The tests can't prove real delivery. Before a release, install the plugin in Hermes with a real Linq number, and check on an iPhone:
   1. Send a text. One reply arrives in the same chat, after a read receipt and a typing indicator.

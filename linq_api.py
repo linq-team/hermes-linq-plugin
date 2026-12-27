@@ -72,7 +72,7 @@ class LinqClient:
         client: "Optional[httpx.AsyncClient]" = None,
     ) -> None:
         if not HTTPX_AVAILABLE:
-            raise RuntimeError("httpx is missing. Hermes 1.1.1 and later include it")
+            raise RuntimeError("httpx is missing. Hermes 1.0.8 and later include it")
         self._token = token
         self._api_base = api_base.rstrip("/")
         self._timeout = timeout
