@@ -56,12 +56,16 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             PlatformEntry(name="linq", label="Linq", adapter_factory=cls.module.LinqAdapter, check_fn=lambda: True)
         )
 
+    def setUp(self):
+        # Keep the settings of the computer that runs the tests out of them.
+        environ = {k: v for k, v in os.environ.items() if not k.startswith(("LINQ_", "GATEWAY_"))}
+        patch = mock.patch.dict(os.environ, environ, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def adapter(self, allowed=True, **extra):
-        settings = {"api_token": "token", "webhook_secret": "secret", **extra}
-        with mock.patch.dict(os.environ):
-            for name in [name for name in os.environ if name.startswith("LINQ_")]:
-                del os.environ[name]
-            adapter = self.module.LinqAdapter(PlatformConfig(enabled=True, extra=settings))
+        settings = {"api_token": "token", "webhook_secret": "secret", "from_phone": LINE, **extra}
+        adapter = self.module.LinqAdapter(PlatformConfig(enabled=True, extra=settings))
         adapter._client = mock.AsyncMock()
         adapter._client.send_message.return_value = {"message_id": "m"}
         adapter._client.start_typing.return_value = True
@@ -149,6 +153,14 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await adapter.stop_typing(CHAT)
         await adapter.stop_typing(CHAT)
         self.assertEqual(adapter._client.stop_typing.await_count, 1)
+
+    async def test_typing_is_tried_again_soon_after_a_failure(self):
+        adapter = self.adapter()
+        adapter._client.start_typing.return_value = False
+        with mock.patch.object(self.module.time, "monotonic") as clock:
+            for clock.return_value in (100, 102, 111):
+                await adapter.send_typing(CHAT)
+        self.assertEqual(adapter._client.start_typing.await_count, 2)
 
 
 if __name__ == "__main__":
