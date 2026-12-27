@@ -1,0 +1,209 @@
+"""The plugin in a real Hermes gateway, with a fake Linq API and a fake model.
+
+Run it with tests/run.sh, which starts it inside Hermes' own Docker image.
+"""
+import itertools
+import json
+import os
+import shutil
+import subprocess
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from fakes import LINE, OTHER_LINE, SECRET, TOKEN, Fakes
+
+PLUGIN = Path(__file__).resolve().parents[2]
+LOGS = Path(os.environ.get("LOGS", "/tmp"))
+HERMES_HOME = Path(os.environ["HERMES_HOME"])
+STRANGER = "+12025550199"
+PEOPLE = [f"+120255501{n}" for n in range(10, 60)]
+people = iter(PEOPLE)
+numbers = itertools.count(1)
+
+
+def run(*command, cwd=None):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise AssertionError(f"{' '.join(command)} failed\n{result.stdout}{result.stderr}")
+    return result.stdout
+
+
+def wait_for(what, check, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if found := check():
+            return found
+        time.sleep(0.1)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+class GatewayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fakes = Fakes()
+        cls.addClassCleanup(cls.fakes.close)
+        cls.addClassCleanup(cls.save_calls)
+        cls.install()
+        log = (LOGS / "gateway.log").open("w")
+        cls.addClassCleanup(log.close)
+        cls.gateway = subprocess.Popen(["hermes", "gateway", "run"], stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+        cls.addClassCleanup(cls.stop_gateway)
+        wait_for("the gateway to start", cls.is_ready, timeout=90)
+
+    @classmethod
+    def install(cls):
+        """The steps of the README, with this checkout in place of the GitHub repository."""
+        source = Path("/tmp/hermes-linq-plugin")
+        shutil.copytree(PLUGIN, source, ignore=shutil.ignore_patterns(".git", "__pycache__", "logs"))
+        run("git", "init", "-q", cwd=source)
+        run("git", "add", "-A", cwd=source)
+        run("git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "test", cwd=source)
+        run("hermes", "plugins", "install", source.as_uri(), "--enable")
+        model = {"default": "fake", "provider": "custom", "base_url": cls.fakes.url + "/model", "api_key": "fake"}
+        for key, value in model.items():
+            run("hermes", "config", "set", f"model.{key}", value)
+        run("hermes", "linq", "setup", "--token", TOKEN, "--phone", LINE)
+        shown = run("hermes", "linq", "webhook", "show", "--public-url", "http://127.0.0.1:8790")
+        cls.webhook_url = next(word for word in shown.split() if word.startswith("http://127.0.0.1:8790"))
+        settings = {
+            "LINQ_API_BASE": cls.fakes.url + "/v3",
+            "LINQ_WEBHOOK_SECRET": SECRET,
+            # OTHER_LINE is here to check that the agent ignores its own account even then.
+            "LINQ_ALLOWED_USERS": ",".join([*PEOPLE, OTHER_LINE]),
+            # Without a home channel, Hermes texts every new person a note about it.
+            "LINQ_HOME_CHANNEL": "00000000-0000-0000-0000-000000000000",
+        }
+        with (HERMES_HOME / ".env").open("a") as env:
+            env.write("\n" + "".join(f"{name}={value}\n" for name, value in settings.items()))
+
+    @classmethod
+    def is_ready(cls):
+        if cls.gateway.poll() is not None:
+            raise AssertionError(f"the gateway stopped; see {LOGS / 'gateway.log'}")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8790/healthz", timeout=2) as response:
+                return response.status == 200
+        except (urllib.error.URLError, OSError):
+            return False
+
+    @classmethod
+    def stop_gateway(cls):
+        cls.gateway.terminate()
+        try:
+            cls.gateway.wait(20)
+        except subprocess.TimeoutExpired:
+            cls.gateway.kill()
+            cls.gateway.wait()
+
+    @classmethod
+    def save_calls(cls):
+        record = {"calls": cls.fakes.calls, "sent": cls.fakes.sent, "prompts": cls.fakes.prompts}
+        (LOGS / "calls.json").write_text(json.dumps(record, indent=2))
+
+    # -- what people do, and what they see
+
+    def text(self, chat, sender, words="", *, status=200, **options):
+        """Send a text that ends in its own #name. Returns the name and the message id."""
+        name = f"#text{next(numbers)}-"
+        got, message_id = self.fakes.deliver(self.webhook_url, chat, sender, f"{words} {name}".strip(), **options)
+        self.assertEqual(got, status, f"the plugin's answer to the webhook of {name}")
+        return name, message_id
+
+    def sent_to(self, chat):
+        return [message["text"] for message in list(self.fakes.sent) if message["chat"] == chat]
+
+    def wait_for_reply(self, chat, name):
+        wait_for(f"the reply to {name}", lambda: f"Reply to {name}" in self.sent_to(chat))
+
+    def settle(self):
+        """Wait until the gateway has handled a newer message, in a chat of its own."""
+        person = next(people)
+        chat = self.fakes.chat(person)
+        name, _ = self.text(chat, person)
+        self.wait_for_reply(chat, name)
+
+    def assert_ignored(self, chat, name):
+        before = self.sent_to(chat)
+        self.settle()
+        self.assertEqual(self.sent_to(chat), before)
+        self.assertFalse([prompt for prompt in self.fakes.prompts if name in prompt], "the agent got the message")
+
+    def calls_about(self, chat):
+        return [(call["method"], call["path"]) for call in self.fakes.calls if chat in call["path"]]
+
+    # -- direct messages
+
+    def test_a_text_gets_one_reply(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        name, _ = self.text(chat, person, "Hello")
+        self.wait_for_reply(chat, name)
+        self.settle()
+        self.assertEqual(self.sent_to(chat), [f"Reply to {name}"])
+        self.assertIn(("POST", f"/v3/chats/{chat}/typing"), self.calls_about(chat))
+        self.assertIn(("POST", f"/v3/chats/{chat}/read"), self.calls_about(chat))
+        failed = [call for call in self.fakes.calls if chat in call["path"] and call["status"] >= 300]
+        self.assertEqual(failed, [])
+
+    def test_a_bad_signature_is_refused(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        name, _ = self.text(chat, person, status=401, secret="whsec_d3Jvbmc=")
+        self.assert_ignored(chat, name)
+        self.assertEqual(self.calls_about(chat), [])
+
+    def test_a_stranger_gets_nothing(self):
+        chat = self.fakes.chat(STRANGER)
+        name, _ = self.text(chat, STRANGER, "Hello")
+        self.assert_ignored(chat, name)
+        self.assertEqual(self.calls_about(chat), [], "a stranger must not see a read receipt or typing indicator")
+
+    def test_a_send_whose_answer_is_lost_arrives_once(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        self.fakes.lose_answer_to = "Reply to"
+        name, _ = self.text(chat, person)
+        sends = ("POST", f"/v3/chats/{chat}/messages")
+        wait_for("a second attempt", lambda: self.calls_about(chat).count(sends) > 1)
+        self.settle()
+        self.assertEqual(self.sent_to(chat), [f"Reply to {name}"])
+
+    # -- groups
+
+    def test_a_group_gets_an_answer_only_when_the_agent_is_addressed(self):
+        ann, ben = next(people), next(people)
+        group = self.fakes.chat(ann, ben)
+        plain, plain_id = self.text(group, ann, "Lunch?")
+        self.assert_ignored(group, plain)
+        to_ann, _ = self.text(group, ben, "Yes", reply_to=plain_id)
+        self.assert_ignored(group, to_ann)
+
+        mention, _ = self.text(group, ann, "Agent hi", mention=True)
+        self.wait_for_reply(group, mention)
+        wake_word, _ = self.text(group, ben, "Hermes, hi")
+        self.wait_for_reply(group, wake_word)
+        self.assertEqual(self.sent_to(group), [f"Reply to {mention}", f"Reply to {wake_word}"])
+
+    def test_a_group_reply_in_a_thread_with_the_agent_is_answered(self):
+        ann, ben = next(people), next(people)
+        group = self.fakes.chat(ann, ben)
+        first, first_id = self.text(group, ann, "Agent hi", mention=True)
+        self.wait_for_reply(group, first)
+        # The thread starts with Ann's message, so Ben's reply points at that one.
+        second, _ = self.text(group, ben, "And me?", reply_to=first_id)
+        self.wait_for_reply(group, second)
+
+    def test_a_group_ignores_a_stranger_and_the_accounts_own_numbers(self):
+        for sender in (STRANGER, OTHER_LINE):
+            with self.subTest(sender=sender):
+                group = self.fakes.chat(next(people), sender)
+                name, _ = self.text(group, sender, "Agent hi", mention=True)
+                self.assert_ignored(group, name)
+                self.assertEqual(self.calls_about(group), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

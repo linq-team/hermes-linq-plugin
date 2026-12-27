@@ -30,7 +30,8 @@ direct `httpx` call.
 hermes plugins install linq-team/hermes-linq-plugin --enable
 ```
 
-Tested on Hermes 1.1.1, which already includes the packages the plugin needs.
+It needs Hermes 1.0.8 or newer, which already includes the packages the plugin
+uses. Every change is tested on 1.0.8 and on 1.1.1.
 
 ## Setup
 
@@ -198,15 +199,8 @@ Outbound:  agent → LinqClient (httpx) → Linq REST API → iMessage
 
 ## Development
 
-The security-critical and parsing logic lives in `signing.py` and `auth.py`,
-which import nothing from Hermes. Tests that need `httpx` or Hermes are skipped
-where those are missing:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Run it with the Python that Hermes uses to run every test.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to test and send a change. No
+Linq account is needed.
 
 ## Notes / assumptions to confirm against a live account
 

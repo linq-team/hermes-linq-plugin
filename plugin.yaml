@@ -2,6 +2,7 @@ name: linq-platform
 label: Linq iMessage
 kind: platform
 version: 0.1.0
+requires_hermes: ">=1.0.8"
 description: >
   Linq iMessage gateway adapter for Hermes Agent. Sends and receives real
   iMessage "blue bubbles" through the hosted Linq partner API
