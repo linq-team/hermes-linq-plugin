@@ -1,5 +1,6 @@
 """Tests for the adapter. They need Hermes, and are skipped where it isn't installed."""
 import asyncio
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -23,6 +24,7 @@ CHAT = "8f392755-6865-4b18-880a-227f9d8b458f"
 PERSON = "+12025559876"
 LINE = "+12025551234"
 OTHER_LINE = "+12025551235"
+SECRET = "whsec_c2VjcmV0"  # base64 of "secret"
 
 
 def load_adapter():
@@ -68,7 +70,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patch.stop)
 
     def adapter(self, allowed=True, **extra):
-        settings = {"api_token": "token", "webhook_secret": "secret", "from_phone": LINE, **extra}
+        settings = {"api_token": "token", "webhook_secret": SECRET, "from_phone": LINE, **extra}
         adapter = self.module.LinqAdapter(PlatformConfig(enabled=True, extra=settings))
         adapter._client = mock.AsyncMock()
         adapter._client.send_message.return_value = {"message_id": "m"}
@@ -82,8 +84,10 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
     async def deliver(self, adapter, payload):
         body = json.dumps(payload).encode()
         timestamp = str(int(time.time()))
-        signature = hmac.new(b"secret", timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-        request = mock.Mock(headers={"X-Webhook-Timestamp": timestamp, "X-Webhook-Signature": signature})
+        digest = hmac.new(b"secret", f"event.{timestamp}.".encode() + body, hashlib.sha256).digest()
+        signature = "v1," + base64.b64encode(digest).decode()
+        headers = {"webhook-id": "event", "webhook-timestamp": timestamp, "webhook-signature": signature}
+        request = mock.Mock(headers=headers)
         request.read = mock.AsyncMock(return_value=body)
         return (await adapter._handle_webhook(request)).status
 

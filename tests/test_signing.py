@@ -3,12 +3,12 @@
 These use only the standard library so they run anywhere — no Hermes runtime,
 httpx, or aiohttp required.  Run with:  python -m unittest discover -s tests
 """
+import base64
 import hashlib
 import hmac
 import json
 import os
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,98 +16,69 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import signing  # noqa: E402
 
 
-def _sign(secret: str, ts: int, body: bytes) -> str:
-    msg = f"{ts}.".encode("utf-8") + body
-    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+# The example of the Standard Webhooks specification.
+SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+BODY = b'{"test": 2432232314}'
+NOW = 1614265330
+HEADERS = {
+    "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+    "webhook-timestamp": str(NOW),
+    "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+}
 
 
 class VerifySignatureTest(unittest.TestCase):
-    def setUp(self):
-        self.secret = "s3cr3t"
-        self.body = b'{"event_type":"message.received"}'
-        self.now = 1_700_000_000
+    def verify(self, *, body=BODY, secret=SECRET, now=NOW, **headers):
+        changed = {name.replace("_", "-"): value for name, value in headers.items()}
+        sent = {name: value for name, value in {**HEADERS, **changed}.items() if value is not None}
+        return signing.verify_signature(body=body, headers=sent, signing_secret=secret, now=float(now))
 
-    def test_valid_signature(self):
-        ts = self.now
-        sig = _sign(self.secret, ts, self.body)
-        self.assertTrue(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret, now=self.now,
-            )
-        )
+    def test_valid(self):
+        self.assertTrue(self.verify())
 
-    def test_sha256_prefix_accepted(self):
-        ts = self.now
-        sig = "sha256=" + _sign(self.secret, ts, self.body)
-        self.assertTrue(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret, now=self.now,
-            )
-        )
+    def test_one_of_several_signatures(self):
+        self.assertTrue(self.verify(webhook_signature="v1,b3RoZXI= " + HEADERS["webhook-signature"]))
 
-    def test_wrong_secret_rejected(self):
-        ts = self.now
-        sig = _sign("other", ts, self.body)
-        self.assertFalse(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret, now=self.now,
-            )
-        )
+    def test_refused(self):
+        signature = HEADERS["webhook-signature"]
+        for changed in (
+            {"body": BODY + b" "},
+            {"secret": "whsec_b3RoZXI="},
+            {"webhook_id": "msg_other"},
+            {"webhook_id": None},
+            {"webhook_timestamp": str(NOW + 1)},
+            {"webhook_timestamp": "yesterday"},
+            {"webhook_timestamp": "9" * 400},
+            {"webhook_timestamp": None},
+            {"webhook_signature": signature.replace("v1,", "v2,")},
+            {"webhook_signature": signature.removeprefix("v1,")},
+            {"webhook_signature": "v1,\u00e9"},
+            {"webhook_signature": ""},
+            {"webhook_signature": None},
+        ):
+            with self.subTest(changed=changed):
+                self.assertFalse(self.verify(**changed))
 
-    def test_tampered_body_rejected(self):
-        ts = self.now
-        sig = _sign(self.secret, ts, self.body)
-        self.assertFalse(
-            signing.verify_signature(
-                body=b"tampered", timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret, now=self.now,
-            )
-        )
+    def test_only_within_five_minutes(self):
+        for seconds, accepted in ((300, True), (-300, True), (301, False), (-301, False)):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(self.verify(now=NOW + seconds), accepted)
 
-    def test_stale_timestamp_rejected(self):
-        ts = self.now - 10_000
-        sig = _sign(self.secret, ts, self.body)
-        self.assertFalse(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret, now=self.now,
-            )
-        )
+    def sign(self, key):
+        signed = f"{HEADERS['webhook-id']}.{NOW}.".encode() + BODY
+        return "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
 
-    def test_missing_fields_rejected(self):
-        self.assertFalse(
-            signing.verify_signature(
-                body=self.body, timestamp_header="", signature_header="x",
-                signing_secret=self.secret, now=self.now,
-            )
-        )
-        self.assertFalse(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(self.now), signature_header="x",
-                signing_secret="", now=self.now,
-            )
-        )
+    def test_older_secret(self):
+        key = b"\xfb\xff\xfe" * 10 + b"\xfb\xff"
+        secret = base64.urlsafe_b64encode(key).decode()
+        self.assertIn("-", secret)
+        self.assertIn("_", secret)
+        self.assertTrue(self.verify(secret=secret, webhook_signature=self.sign(key)))
 
-    def test_non_numeric_timestamp_rejected(self):
-        self.assertFalse(
-            signing.verify_signature(
-                body=self.body, timestamp_header="not-a-number",
-                signature_header="x", signing_secret=self.secret, now=self.now,
-            )
-        )
-
-    def test_default_now_uses_wall_clock(self):
-        ts = int(time.time())
-        sig = _sign(self.secret, ts, self.body)
-        self.assertTrue(
-            signing.verify_signature(
-                body=self.body, timestamp_header=str(ts), signature_header=sig,
-                signing_secret=self.secret,
-            )
-        )
+    def test_a_secret_without_a_key_accepts_nothing(self):
+        for secret in ("", "whsec_", "not a secret"):
+            with self.subTest(secret=secret):
+                self.assertFalse(self.verify(secret=secret, webhook_signature=self.sign(b"")))
 
 
 class MentionGatingTest(unittest.TestCase):
