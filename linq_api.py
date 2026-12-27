@@ -116,6 +116,7 @@ class LinqClient:
         must be safe to repeat.
         """
         url = f"{self._api_base}{path}"
+        maybe_handled = False
         for attempt in range(_MAX_RETRIES + 1):
             last = attempt == _MAX_RETRIES
             retry_after = 0.0
@@ -129,12 +130,18 @@ class LinqClient:
             except httpx.TransportError:
                 if last:
                     raise
+                maybe_handled = True
             else:
+                if resp.is_success:
+                    return resp
                 retry_after = _retry_after(resp)
-                if last or retry_after > _MAX_RETRY_WAIT_SECONDS:
-                    return resp
-                if not (resp.status_code == 429 or resp.status_code >= 500):
-                    return resp
+                limited = resp.status_code == 429
+                maybe_handled = maybe_handled or resp.status_code >= 500
+                too_long = retry_after > _MAX_RETRY_WAIT_SECONDS
+                if last or too_long or not (limited or resp.status_code >= 500):
+                    # The caller may wait and send again only if nothing was sent yet.
+                    wait = retry_after if limited and not maybe_handled else 0
+                    raise LinqApiError(resp.status_code, _safe_text(resp), retry_after=wait or None)
             await asyncio.sleep(retry_after or (_RETRY_DELAY_MS / 1000) * (2 ** attempt))
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -167,11 +174,6 @@ class LinqClient:
             f"/chats/{_quote(chat_id)}/messages",
             json_body={"message": message},
         )
-        if not resp.is_success:
-            limited = resp.status_code == 429
-            raise LinqApiError(
-                resp.status_code, _safe_text(resp), retry_after=_retry_after(resp) or None if limited else None
-            )
         data = _safe_json(resp)
         msg = data.get("message") if isinstance(data, dict) else None
         return {

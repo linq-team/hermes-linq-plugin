@@ -70,6 +70,14 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
             await self.client.send_message("c", text="hi")
         self.assertEqual(raised.exception.retry_after, 60)
 
+    async def test_a_rate_limit_after_a_lost_answer_is_final(self):
+        limited = httpx.Response(429, headers={"retry-after": "60"})
+        for lost in (httpx.ReadTimeout(""), httpx.Response(502)):
+            self.answers = [lost, limited]
+            with self.assertRaises(linq_api.LinqApiError) as raised:
+                await self.client.send_message("c", text="hi")
+            self.assertIsNone(raised.exception.retry_after)
+
     async def test_typing_is_tried_once(self):
         self.answers = [httpx.ConnectError("down")]
         self.assertFalse(await self.client.start_typing("c"))

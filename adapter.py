@@ -83,6 +83,7 @@ _IMAGE_PREFIXES = ("image/",)
 # Linq shows a typing indicator for about 85 seconds.  Hermes asks for one every
 # two seconds, so most of those calls are skipped.
 _TYPING_REFRESH_SECONDS = 60
+_TYPING_RETRY_SECONDS = 10
 
 # Linq waits 10 seconds for a webhook's answer, so a lookup must take less.
 _GROUP_LOOKUP_SECONDS = 8
@@ -558,7 +559,7 @@ class LinqAdapter(BasePlatformAdapter):
     def _send_retry_is_final(self, result: SendResult) -> bool:
         # LinqClient has already retried, with one idempotency key.  Hermes would
         # send the text again as a new message, and the person could get it twice.
-        # Only a rate limit is sure to mean that nothing was sent.
+        # LinqClient sets retry_after only when it is sure that nothing was sent.
         return result.retry_after is None
 
     async def send_image(
@@ -604,7 +605,8 @@ class LinqAdapter(BasePlatformAdapter):
         if self._client is None or (since is not None and now - since < _TYPING_REFRESH_SECONDS):
             return
         self._typing_since[chat_id] = now  # before the call, which Hermes may cancel
-        await self._client.start_typing(chat_id)
+        if not await self._client.start_typing(chat_id):
+            self._typing_since[chat_id] = now - _TYPING_REFRESH_SECONDS + _TYPING_RETRY_SECONDS
 
     async def stop_typing(self, chat_id: str) -> None:
         if self._typing_since.pop(chat_id, None) is not None and self._client is not None:
@@ -691,7 +693,9 @@ def register(ctx) -> None:
         check_fn=check_requirements,
         validate_config=validate_config,
         is_connected=is_connected,
-        required_env=["LINQ_API_TOKEN"],
+        # validate_config doesn't check the secret: Hermes would skip the channel
+        # without a reason, and connect() says what is missing.
+        required_env=["LINQ_API_TOKEN", "LINQ_WEBHOOK_SECRET"],
         install_hint=(
             "Run: hermes linq setup  (stores your Linq API token + from-phone, "
             "then register a webhook URL in your Linq dashboard)."
