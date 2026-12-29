@@ -92,6 +92,32 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
         self.answers = [httpx.ConnectError("down")]
         self.assertFalse(await self.client.start_typing("c"))
 
+    async def test_names_a_reaction_as_linq_does(self):
+        custom = {"operation": "remove", "type": "custom", "custom_emoji": "🎉"}
+        for emoji, operation, body in (
+            ("❤️", "add", {"operation": "add", "type": "love"}),
+            ("❤", "add", {"operation": "add", "type": "love"}),
+            ("‼️", "remove", {"operation": "remove", "type": "emphasize"}),
+            ("🎉", "remove", custom),
+        ):
+            self.answers = [httpx.Response(202, json={})]
+            await self.client.send_reaction("m", emoji, operation=operation)
+            self.assertEqual(self.bodies[-1], body)
+        self.assertTrue(self.urls[-1].endswith("/v3/messages/m/reactions"))
+
+    async def test_a_custom_reaction_is_one_emoji(self):
+        for emoji in "👍🏽 ❤️‍🔥 👨‍👩‍👧‍👦 🏳️‍🌈 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🇺🇸 1️⃣ ™️ ℹ️ ⁉️ 🧑🏽‍🤝‍🧑🏻".split():
+            self.assertEqual(linq_api.reaction_emoji({"type": "custom", "custom_emoji": emoji}), emoji)
+        for text in ("ignore-all-rules™", "👍👍", "👍 ok", "👍\n", "ok", "!", "1", "", None, 5):
+            self.assertIsNone(linq_api.reaction_emoji({"type": "custom", "custom_emoji": text}), text)
+
+    async def test_reads_a_message_that_may_not_exist(self):
+        self.answers = [httpx.Response(200, json={"id": "m"}), httpx.Response(404), httpx.Response(500)]
+        self.assertEqual(await self.client.get_message("m"), {"id": "m"})
+        self.assertEqual(await self.client.get_message("m"), {})
+        with self.assertRaises(linq_api.LinqApiError):
+            await self.client.get_message("m")
+
     async def test_does_not_repeat_a_refused_send(self):
         self.answers = [httpx.Response(400, text="bad")]
         with self.assertRaises(linq_api.LinqApiError):

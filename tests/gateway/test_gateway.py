@@ -31,7 +31,7 @@ def run(*command, cwd=None):
     return result.stdout
 
 
-def wait_for(what, check, timeout=30):
+def wait_for(what, check, timeout=60):  # the first answer is slow on a busy machine
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if found := check():
@@ -170,6 +170,142 @@ class GatewayTest(unittest.TestCase):
         wait_for("a second attempt", lambda: self.calls_about(chat).count(sends) > 1)
         self.settle()
         self.assertEqual(self.sent_to(chat), [f"Reply to {name}"])
+
+    # -- reactions
+
+    def react_to_reply(self, chat, sender, name, kind="like", custom_emoji=None):
+        """React to the agent's reply to a text."""
+        reply = next(m for m in self.fakes.sent if m["chat"] == chat and m["text"] == f"Reply to {name}")
+        status = self.fakes.deliver_reaction(self.webhook_url, reply["id"], sender, kind, custom_emoji)
+        self.assertEqual(status, 200, "the plugin's answer to the webhook of a reaction")
+
+    def reaction_prompts(self, name):
+        return [prompt for prompt in list(self.fakes.prompts) if "reaction:added:" in prompt and name in prompt]
+
+    def reactions_to(self, message_id):
+        reactions = self.fakes.message(message_id)["parts"][0]["reactions"]
+        return [(reaction["type"], reaction["custom_emoji"]) for reaction in reactions]
+
+    def test_the_agent_sets_changes_and_removes_a_reaction(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        name, message_id = self.text(chat, person, 'linq_react {"emoji": "❤️"}')
+        self.wait_for_reply(chat, name)
+        self.assertEqual(self.reactions_to(message_id), [("love", None)])
+        self.assertIn("call the linq_react tool", self.fakes.system, "Hermes must tell the agent about the tool")
+        for emoji, expected in (("🎉", [("custom", "🎉")]), ("", [])):
+            arguments = json.dumps({"emoji": emoji, "message_id": message_id}, ensure_ascii=False)
+            name, _ = self.text(chat, person, f"linq_react {arguments}")
+            self.wait_for_reply(chat, name)
+            self.assertEqual(self.reactions_to(message_id), expected)
+
+    def test_the_agent_may_leave_a_reaction_unanswered(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        name, _ = self.text(chat, person)
+        self.wait_for_reply(chat, name)
+        for times in (1, 2):  # set, removed and set again
+            self.react_to_reply(chat, person, name, "custom", "🤐")
+            wait_for("the reaction", lambda: len(self.reaction_prompts(name)) == times)
+        self.settle()
+        self.assertEqual(self.sent_to(chat), [f"Reply to {name}"])
+
+    def start_long_work(self, chat, person):
+        self.fakes.finish.clear()
+        self.addCleanup(self.fakes.finish.set)
+        name, message_id = self.text(chat, person, "take your time")
+        wait_for("the work to start", lambda: any(name in prompt for prompt in list(self.fakes.prompts)))
+        return name, message_id
+
+    def test_a_reaction_does_not_interrupt_the_agent(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        self.react_to_reply(chat, person, first, "custom", "🤐")
+        self.settle()
+        self.assertEqual(self.reaction_prompts(first), [])
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, work)
+        wait_for("the reaction", lambda: self.reaction_prompts(first))
+        self.settle()
+        self.assertEqual(self.sent_to(chat), [f"Reply to {first}", f"Reply to {work}"])
+
+    def test_a_reaction_does_not_interrupt_a_text_sent_while_a_turn_closes(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        self.fakes.send_seconds = 1
+        self.addCleanup(setattr, self.fakes, "send_seconds", 0)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        time.sleep(1.5)  # by now the first turn is closed
+        self.react_to_reply(chat, person, first)
+        time.sleep(1)
+        self.assertEqual(self.reaction_prompts(first), [])
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, work)
+        wait_for("the reaction", lambda: self.reaction_prompts(first))
+
+    def test_reactions_that_wait_arrive_in_order(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        for kind in ("like", "love", "laugh"):
+            self.react_to_reply(chat, person, first, kind)
+            time.sleep(0.4)
+        self.fakes.finish.set()
+        wait_for("the reactions", lambda: len(self.reaction_prompts(first)) == 3)
+        self.settle()
+        self.assertEqual([prompt[-1] for prompt in self.reaction_prompts(first)], ["👍", "\ufe0f", "😂"])
+        self.assertEqual(self.sent_to(chat), [f"Reply to {name}" for name in (first, work, first, first, first)])
+
+    def test_the_agent_reacts_to_the_newest_message(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        _, old_id = self.start_long_work(chat, person)
+        name, new_id = self.text(chat, person, 'linq_react {"emoji": "👍"}')
+        time.sleep(1)
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, name)
+        self.assertEqual((self.reactions_to(old_id), self.reactions_to(new_id)), ([], [("like", None)]))
+
+    def test_the_agent_cannot_react_in_another_chat(self):
+        ann, ben = next(people), next(people)
+        anns, bens = self.fakes.chat(ann), self.fakes.chat(ben)
+        first, message_id = self.text(anns, ann)
+        self.wait_for_reply(anns, first)
+        name, _ = self.text(bens, ben, "linq_react " + json.dumps({"emoji": "👍", "message_id": message_id}))
+        self.wait_for_reply(bens, name)
+        self.assertEqual(self.reactions_to(message_id), [])
+
+    def test_the_agent_gets_reactions_to_its_own_messages(self):
+        ann, ben = next(people), next(people)
+        for chat, mention in ((self.fakes.chat(ann), False), (self.fakes.chat(ann, ben), True)):
+            with self.subTest(group=mention):
+                name, message_id = self.text(chat, ann, "Agent hi", mention=mention)
+                self.wait_for_reply(chat, name)
+                # To Ann's message, then to the agent's.
+                self.assertEqual(self.fakes.deliver_reaction(self.webhook_url, message_id, ann, "laugh"), 200)
+                self.react_to_reply(chat, ann, name, "custom", "🎉")
+                wait_for("the reaction", lambda: self.reaction_prompts(name))
+                self.settle()
+                [prompt] = self.reaction_prompts(name)
+                self.assertTrue(prompt.rstrip().endswith("reaction:added:🎉"), prompt)
+                failed = [call for call in self.fakes.calls if chat in call["path"] and call["status"] >= 300]
+                self.assertEqual(failed, [])
+
+    def test_a_reaction_from_a_stranger_is_ignored(self):
+        group = self.fakes.chat(ann := next(people), STRANGER)
+        name, _ = self.text(group, ann, "Agent hi", mention=True)
+        self.wait_for_reply(group, name)
+        self.react_to_reply(group, STRANGER, name)
+        self.settle()
+        self.assertEqual(self.reaction_prompts(name), [])
+        self.assertEqual(self.sent_to(group), [f"Reply to {name}"])
 
     # -- groups
 

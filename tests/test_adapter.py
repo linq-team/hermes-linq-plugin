@@ -53,6 +53,22 @@ def received(parts=None, sender=PERSON, reply_to=None, **chat):
     }
 
 
+def reacted(**data):
+    return {
+        "webhook_version": "2026-02-03",
+        "event_type": "reaction.added",
+        "data": {
+            "chat_id": CHAT,
+            "message_id": "69a37c7d-af4f-4b5e-af42-e28e98ce873a",
+            "reaction_type": "like",
+            "custom_emoji": None,
+            "is_from_me": False,
+            "from_handle": {"handle": PERSON},
+            **data,
+        },
+    }
+
+
 @unittest.skipIf(PlatformConfig is None, "Hermes is not installed")
 class AdapterTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -81,12 +97,12 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         adapter.handle_message = mock.AsyncMock()
         return adapter
 
-    async def deliver(self, adapter, payload):
+    async def deliver(self, adapter, payload, event_id="event"):
         body = json.dumps(payload).encode()
         timestamp = str(int(time.time()))
-        digest = hmac.new(b"secret", f"event.{timestamp}.".encode() + body, hashlib.sha256).digest()
+        digest = hmac.new(b"secret", f"{event_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
         signature = "v1," + base64.b64encode(digest).decode()
-        headers = {"webhook-id": "event", "webhook-timestamp": timestamp, "webhook-signature": signature}
+        headers = {"webhook-id": event_id, "webhook-timestamp": timestamp, "webhook-signature": signature}
         request = mock.Mock(headers=headers)
         request.read = mock.AsyncMock(return_value=body)
         return (await adapter._handle_webhook(request)).status
@@ -163,6 +179,10 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await adapter.stop_typing(CHAT)
         await adapter.stop_typing(CHAT)
         self.assertEqual(adapter._client.stop_typing.await_count, 1)
+        with mock.patch.object(self.module.time, "monotonic") as clock:
+            for clock.return_value, calls in ((100, 3), (159, 3), (161, 4)):
+                await adapter.send_typing(CHAT)
+                self.assertEqual(adapter._client.start_typing.await_count, calls)
 
     async def test_typing_is_tried_again_soon_after_a_failure(self):
         adapter = self.adapter()
@@ -215,6 +235,111 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
     async def test_ignores_a_chat_of_unknown_type(self):
         for is_group in (None, "true"):
             self.assertIsNone(await self.answers(self.adapter(allowed_users=[PERSON]), is_group=is_group))
+
+    def reacting(self, is_group=False, message=None, **extra):
+        adapter = self.adapter(allowed_users=[PERSON], **extra)
+        adapter._client.get_chat.return_value = {"is_group": is_group}
+        parts = [{"type": "text", "value": "Lunch at noon?"}]
+        mine = {"is_from_me": True, "chat_id": CHAT, "from_handle": {"handle": LINE}, "parts": parts}
+        adapter._client.get_message.return_value = mine if message is None else message
+        return adapter
+
+    async def test_the_agent_gets_a_reaction_to_its_message(self):
+        custom = {"reaction_type": "custom", "custom_emoji": "🎉"}
+        for is_group, reaction, emoji in ((False, {}, "👍"), (True, {}, "👍"), (False, custom, "🎉")):
+            adapter = self.reacting(is_group)
+            self.assertEqual(await self.deliver(adapter, reacted(**reaction)), 200)
+            [event] = adapter.handle_message.await_args.args
+            self.assertEqual(event.text, f"reaction:added:{emoji}")
+            self.assertEqual((event.reply_to_text, event.reply_to_is_own_message), ("Lunch at noon?", True))
+            self.assertEqual(event.source.chat_type, "group" if is_group else "dm")
+            self.assertIsNone(event.message_id)
+
+    async def test_a_reaction_waits_until_the_agent_is_done(self):
+        adapter = self.reacting()
+        with mock.patch.object(self.module, "_REACTION_WAIT_SECONDS", 1):
+            for done, passed_on in ((True, 1), (False, 1)):
+                with mock.patch.object(adapter, "_is_busy", side_effect=[True, True, *([False] if done else [True] * 9)]):
+                    self.assertEqual(await self.deliver(adapter, reacted(), f"event {done}"), 200)
+                    await asyncio.gather(*adapter._tasks)
+                self.assertEqual(adapter.handle_message.await_count, passed_on)
+        with mock.patch.object(adapter, "_is_busy", side_effect=[True, False]), self.assertLogs(level="ERROR"):
+            adapter.handle_message.side_effect = RuntimeError("boom")
+            self.assertEqual(await self.deliver(adapter, reacted(), "event that fails"), 200)
+            await asyncio.gather(*adapter._tasks)
+        self.assertFalse(adapter.handle_message.await_args.args[0].allow_gateway_control)
+
+    async def test_remembers_the_newest_message_of_each_session(self):
+        first, second = [{"type": "text", "value": "@agent one"}], [{"type": "text", "value": "@agent two"}]
+        for shared in (False, True):
+            adapter = self.adapter(allowed_users=[PERSON, "+12025559877"], group_sessions_per_user=not shared)
+            adapter._is_for_agent = mock.AsyncMock(return_value=True)
+            for number, (sender, parts) in enumerate(((PERSON, first), ("+12025559877", second))):
+                payload = received(parts, sender, is_group=True)
+                payload["data"]["id"] = f"message {number}"
+                self.assertEqual(await self.deliver(adapter, payload), 200)
+            newest = ["message 1"] if shared else ["message 0", "message 1"]
+            self.assertEqual(list(adapter._latest.values()), newest)
+
+        with mock.patch.object(self.module, "_LATEST_MAX_SIZE", 2):
+            for allowed, chats in ((False, []), (True, ["chat 1", "chat 2"])):
+                adapter = self.adapter(allowed)
+                for number in range(3):
+                    payload = received(id=f"chat {number}")
+                    payload["data"]["id"] = f"message in chat {number}"
+                    self.assertEqual(await self.deliver(adapter, payload), 200)
+                self.assertEqual(list(adapter._latest.values()), [f"message in {chat}" for chat in chats])
+
+    async def test_the_reaction_tool_refuses_wrong_arguments(self):
+        adapter = self.adapter()
+        adapter._loop = asyncio.get_running_loop()
+        with mock.patch("gateway.session_context.get_session_env", return_value="linq"):
+            for args in ({"emoji": 5}, {"emoji": ["👍"]}, {}, {"emoji": "👍", "message_id": 5}):
+                self.assertIn("must be text", json.loads(self.module._react_tool(adapter, args))["error"])
+
+    async def test_ignores_other_reactions(self):
+        theirs = {"is_from_me": False, "chat_id": CHAT}
+        other_line = {"is_from_me": True, "chat_id": CHAT, "from_handle": {"handle": OTHER_LINE}}
+        stranger = {"from_handle": {"handle": "+12025550000"}}
+        own = {"from_handle": {"handle": OTHER_LINE}}
+        not_allowed = self.reacting()
+        not_allowed._is_sender_authorized = lambda *_args, **_kwargs: None
+        for name, adapter, reaction in (
+            ("to a person's message", self.reacting(message=theirs), {}),
+            ("to a message Linq doesn't know", self.reacting(message={}), {}),
+            ("to another number of the account", self.reacting(message=other_line), {}),
+            ("by the agent", self.reacting(), {"is_from_me": True}),
+            ("by someone who isn't allowed", not_allowed, {}),
+            ("by someone the allowlist doesn't name, in a group", self.reacting(is_group=True), stranger),
+            ("by another agent of the account", self.reacting(is_group=True, group_allow_from=[OTHER_LINE]), own),
+            ("by another agent of the account, directly", self.reacting(), own),
+            ("in a chat of unknown type", self.reacting(is_group=None), {}),
+            ("a sticker", self.reacting(), {"reaction_type": "sticker"}),
+            ("an image", self.reacting(), {"reaction_type": "custom"}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(await self.deliver(adapter, reacted(**reaction)), 200)
+                adapter.handle_message.assert_not_awaited()
+
+    async def test_a_reaction_is_handled_once_and_can_be_set_again(self):
+        adapter = self.reacting()
+        adapter._client.get_message.side_effect = [RuntimeError("Linq API error 500"), *[mock.DEFAULT] * 2]
+        for event_id, status in (("a", 500), ("a", 200), ("a", 200), ("b", 200)):
+            self.assertEqual(await self.deliver(adapter, reacted(), event_id), status)
+        self.assertEqual(adapter.handle_message.await_count, 2)
+
+    async def test_removes_the_reaction_the_message_has(self):
+        theirs, sticker = {"is_me": False, "type": "love"}, {"is_me": True, "type": "sticker"}
+        mine = {"is_me": True, "type": "custom", "custom_emoji": "🎉"}
+        message = {"chat_id": CHAT, "parts": [{"reactions": [theirs, sticker, mine]}]}
+        adapter = self.reacting(message=message)
+        self.assertTrue((await adapter.remove_reaction(CHAT, "m"))["success"])
+        adapter._client.send_reaction.assert_awaited_once_with("m", "🎉", operation="remove")
+        message["parts"][0]["reactions"].remove(mine)
+        self.assertIn("no reaction", (await adapter.remove_reaction(CHAT, "m"))["error"])
+        self.assertIn("no such message", (await adapter.add_reaction("another chat", "👍", "m"))["error"])
+        self.assertIn("one emoji", (await adapter.add_reaction(CHAT, "thumbs up", "m"))["error"])
+        self.assertEqual(adapter._client.send_reaction.await_count, 1)
 
     async def test_a_failed_group_lookup_is_retried_by_linq(self):
         adapter = self.adapter(allowed_users=[PERSON])
