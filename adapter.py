@@ -9,10 +9,10 @@ the bundled BlueBubbles and Photon iMessage channels.
 Inbound:
     Linq Blue v3 POSTs signed JSON webhooks to a URL you register in the Linq
     dashboard.  The adapter runs an aiohttp server on ``LINQ_WEBHOOK_PORT``,
-    verifies the ``X-Webhook-Signature`` HMAC (``hex(hmac_sha256(secret,
-    "{ts}.{body}"))``), rejects deliveries with a timestamp drift > 5 minutes,
-    dedupes on ``message.id``, and dispatches a normalized ``MessageEvent`` to
-    the gateway runner via ``BasePlatformAdapter.handle_message``.
+    verifies the ``webhook-signature`` header, rejects deliveries with a
+    timestamp drift > 5 minutes, dedupes on ``message.id``, and dispatches a
+    normalized ``MessageEvent`` to the gateway runner via
+    ``BasePlatformAdapter.handle_message``.
 
 Outbound:
     Linq exposes a public REST API, so — unlike Photon — there is no Node
@@ -293,8 +293,7 @@ class LinqAdapter(BasePlatformAdapter):
         body = await request.read()
         if not signing.verify_signature(
             body=body,
-            timestamp_header=request.headers.get("X-Webhook-Timestamp", ""),
-            signature_header=request.headers.get("X-Webhook-Signature", ""),
+            headers=request.headers,
             signing_secret=self._webhook_secret,
         ):
             logger.warning("[linq] rejected webhook with bad signature")

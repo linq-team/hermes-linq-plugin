@@ -8,24 +8,20 @@ helpers here means they can be unit-tested in isolation — ``adapter.py``
 (which *does* import ``gateway.platforms.base``) only runs inside a real
 Hermes runtime, but the security-critical bits below are testable anywhere.
 
-Linq Blue v3 signs outbound webhooks as::
-
-    signature = hex( HMAC_SHA256(secret, f"{timestamp}.{raw_body}") )
-
-delivered in the ``X-Webhook-Signature`` header alongside an
-``X-Webhook-Timestamp`` (unix seconds) header.  This mirrors the scheme used
-by the OpenClaw Linq channel plugin so a single Linq webhook secret verifies
-against both runtimes.
+Linq signs webhooks as the Standard Webhooks specification says
+(https://github.com/standard-webhooks/standard-webhooks), in the headers
+``webhook-id``, ``webhook-timestamp`` and ``webhook-signature``.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -66,36 +62,38 @@ def coerce_bool(value: Any, default: bool = False) -> bool:
 def verify_signature(
     *,
     body: bytes,
-    timestamp_header: str,
-    signature_header: str,
+    headers: Mapping[str, str],
     signing_secret: str,
     now: Optional[float] = None,
     drift: int = TIMESTAMP_DRIFT_SECONDS,
 ) -> bool:
-    """Constant-time verify a Linq Blue v3 webhook signature.
-
-    Returns ``True`` iff the timestamp is within ``drift`` seconds of *now*
-    AND ``signature_header == hex(hmac_sha256(secret, f"{ts}.{body}"))``.
-
-    The signature header may optionally carry a ``sha256=`` prefix; both
-    shapes are accepted.  Exposed at module scope so tests can exercise it
-    without an adapter instance.
-    """
-    if not timestamp_header or not signature_header or not signing_secret:
+    """Whether Linq signed this webhook with the secret, at most ``drift`` seconds from *now*."""
+    message_id = headers.get("webhook-id")
+    timestamp = headers.get("webhook-timestamp")
+    key = _signing_key(signing_secret)
+    if not message_id or not timestamp or not key:
         return False
     try:
-        ts = int(timestamp_header)
-    except (TypeError, ValueError):
+        age = (now if now is not None else time.time()) - int(timestamp)
+    except (ValueError, OverflowError):
         return False
-    if abs((now if now is not None else time.time()) - ts) > drift:
+    if abs(age) > drift:
         return False
-    provided = signature_header[7:] if signature_header.startswith("sha256=") else signature_header
-    message = f"{ts}.".encode("utf-8") + body
-    expected = hmac.new(signing_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    signed = f"{message_id}.{timestamp}.".encode("utf-8", "replace") + body
+    expected = b"v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest())
+    # While a secret is being replaced, the header can hold several signatures.
+    signatures = headers.get("webhook-signature", "").encode("utf-8", "replace").split()
+    return any([hmac.compare_digest(expected, signature) for signature in signatures])
+
+
+def _signing_key(secret: str) -> bytes:
+    """The bytes in a signing secret, or nothing if it isn't one."""
+    # Older secrets have no prefix, and use "-" and "_" for "+" and "/".
+    encoded = secret.strip().removeprefix("whsec_").replace("-", "+").replace("_", "/")
     try:
-        return hmac.compare_digest(expected, provided)
-    except Exception:
-        return False
+        return base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return b""
 
 
 # One of several patterns separated by commas. A comma inside brackets belongs to

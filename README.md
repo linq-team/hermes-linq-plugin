@@ -208,10 +208,6 @@ Linq account is needed.
   so `send_image` forwards a URL and the standalone/cron path skips local files
   with a logged note. If your Linq plan offers an upload endpoint, wire it into
   `LinqClient.send_message`.
-- **Webhook signature.** Verification matches the OpenClaw plugin's scheme
-  (`hex(hmac_sha256(secret, "{timestamp}.{body}"))`, `X-Webhook-Timestamp` /
-  `X-Webhook-Signature`). Adjust `signing.verify_signature` if your dashboard
-  documents a different header layout.
 
 ## License
 

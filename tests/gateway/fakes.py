@@ -2,6 +2,7 @@
 
 The API follows https://cdn.linqapp.com/openapi/linq-api-v3.yaml.
 """
+import base64
 import hashlib
 import hmac
 import json
@@ -77,11 +78,14 @@ class Fakes:
         payload = {"webhook_version": "2026-02-03", "event_type": "message.received", "data": data}
         body = json.dumps(payload).encode()
         timestamp = str(int(time.time()))
-        signature = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+        event_id = str(uuid.uuid4())
+        key = base64.b64decode(secret.removeprefix("whsec_"))
+        digest = hmac.new(key, f"{event_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
         headers = {
             "Content-Type": "application/json",
-            "X-Webhook-Timestamp": timestamp,
-            "X-Webhook-Signature": signature,
+            "webhook-id": event_id,
+            "webhook-timestamp": timestamp,
+            "webhook-signature": "v1," + base64.b64encode(digest).decode(),
         }
         request = urllib.request.Request(webhook_url, body, headers)
         try:
