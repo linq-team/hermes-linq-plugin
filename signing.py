@@ -209,3 +209,61 @@ def is_group_chat(data: dict) -> bool:
         return True
     chat_type = str(data.get("chat_type") or "").lower()
     return chat_type in {"group", "groupchat", "group_chat"}
+
+
+# Webhook payload versions.  Linq picks the version per subscription (the
+# ``?version=`` query on the registered URL, else the latest at creation time)
+# and stamps it on every payload as ``webhook_version``.
+WEBHOOK_VERSION_2025_01_01 = "2025-01-01"
+WEBHOOK_VERSION_2026_02_03 = "2026-02-03"
+
+
+def normalize_inbound(payload: dict) -> dict:
+    """Return a ``message.received`` payload's ``data`` in the 2025-01-01 shape.
+
+    The adapter reads the 2025-01-01 layout: ``chat_id``, ``is_group``,
+    ``from``, ``is_from_me``, ``recipient_phone``, ``received_at`` and a
+    nested ``message`` (``id``, ``parts``, ``reply_to``).  2026-02-03 payloads
+    flatten the message and move chat and sender details into objects, so
+    they are mapped onto that layout here:
+
+    ===================  ==================================
+    2025-01-01           2026-02-03
+    ===================  ==================================
+    ``message.id``       ``id``
+    ``message.parts``    ``parts``
+    ``message.reply_to`` ``reply_to``
+    ``chat_id``          ``chat.id``
+    ``is_group``         ``chat.is_group``
+    ``from``             ``sender_handle.handle``
+    ``is_from_me``       ``direction == "outbound"``
+    ``recipient_phone``  ``chat.owner_handle.handle``
+    ``received_at``      ``sent_at``
+    ``service``          ``service``
+    ===================  ==================================
+
+    Payloads without ``webhook_version``, or with any other version, are
+    returned unchanged.
+    """
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        return {}
+    if payload.get("webhook_version") != WEBHOOK_VERSION_2026_02_03:
+        return data
+
+    chat = data.get("chat") if isinstance(data.get("chat"), dict) else {}
+    sender = data.get("sender_handle") if isinstance(data.get("sender_handle"), dict) else {}
+    owner = chat.get("owner_handle") if isinstance(chat.get("owner_handle"), dict) else {}
+    message = {"id": data.get("id"), "parts": data.get("parts") or []}
+    if data.get("reply_to"):
+        message["reply_to"] = data.get("reply_to")
+    return {
+        "chat_id": chat.get("id"),
+        "is_group": chat.get("is_group"),
+        "from": sender.get("handle"),
+        "is_from_me": data.get("direction") == "outbound",
+        "recipient_phone": owner.get("handle"),
+        "received_at": data.get("sent_at"),
+        "service": data.get("service"),
+        "message": message,
+    }

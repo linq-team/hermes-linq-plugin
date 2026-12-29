@@ -139,7 +139,7 @@ def _cmd_webhook(args: argparse.Namespace) -> int:
     path = os.getenv("LINQ_WEBHOOK_PATH") or _DEFAULT_WEBHOOK_PATH
     port = signing.coerce_port(os.getenv("LINQ_WEBHOOK_PORT"), _DEFAULT_WEBHOOK_PORT)
     bind = os.getenv("LINQ_WEBHOOK_BIND") or _DEFAULT_WEBHOOK_BIND
-    url = f"{public.rstrip('/')}{path}"
+    url = f"{public.rstrip('/')}{path}?version={signing.WEBHOOK_VERSION_2026_02_03}"
     print("Linq webhook registration")
     print(f"  Local listener   : http://{bind}:{port}{path}")
     print(f"  Register this URL in your Linq dashboard:")

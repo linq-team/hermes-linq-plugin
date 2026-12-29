@@ -80,8 +80,14 @@ gateway's public URL:
 
 ```bash
 hermes linq webhook show --public-url https://your-public-host
-# → register  https://your-public-host/linq/webhook  in the Linq dashboard
+# → register  https://your-public-host/linq/webhook?version=2026-02-03  in the Linq dashboard
 ```
+
+The adapter accepts both Linq webhook payload versions, `2025-01-01` and
+`2026-02-03`, and tells them apart by the `webhook_version` field on each
+payload. We recommend keeping `?version=2026-02-03` on the URL: without it,
+Linq uses the latest version at the time the subscription is created, so
+recreating a subscription later could switch its payload format.
 
 Then export the signing secret the dashboard gives you so deliveries are
 verified:
