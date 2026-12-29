@@ -97,7 +97,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     print("✓ Linq setup complete.")
     print("  Next: register a webhook URL in your Linq dashboard so inbound")
     print("        iMessages reach this gateway:")
-    print(f"        hermes linq webhook show --public-url https://YOUR-PUBLIC-HOST")
+    print("        hermes linq webhook show --public-url https://YOUR-PUBLIC-HOST")
     print("  Then start the gateway:")
     print("        hermes gateway run")
     return 0
@@ -146,7 +146,7 @@ def _cmd_webhook(args: argparse.Namespace) -> int:
     url = f"{public.rstrip('/')}{path}?version={signing.WEBHOOK_VERSION_2026_02_03}"
     print("Linq webhook registration")
     print(f"  Local listener   : http://{bind}:{port}{path}")
-    print(f"  Register this URL in your Linq dashboard:")
+    print("  Register this URL in your Linq dashboard:")
     print(f"      {url}")
     print()
     print("  Then add the signing secret your dashboard shows to ~/.hermes/.env.")

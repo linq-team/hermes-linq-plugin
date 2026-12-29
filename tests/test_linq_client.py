@@ -9,6 +9,8 @@ from unittest import mock
 try:
     import httpx
 except ImportError:
+    if os.environ.get("HERMES_REQUIRED"):
+        raise
     httpx = None
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
