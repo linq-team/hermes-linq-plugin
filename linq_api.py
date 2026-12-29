@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from typing import Any, Dict, List, Optional
 
 try:
@@ -33,8 +34,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_API_BASE = "https://api.linqapp.com/api/partner/v3"
 USER_AGENT = "Hermes-Linq/0.1"
-_MAX_RETRIES = 2
+_MAX_RETRIES = 3
 _RETRY_DELAY_MS = 500
+_MAX_RETRY_WAIT_SECONDS = 10.0
+_SIDE_EFFECT_TIMEOUT_SECONDS = 5.0
 
 # Reactions Linq's tapback API understands.
 REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
@@ -43,9 +46,10 @@ REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
 class LinqApiError(RuntimeError):
     """Raised for non-2xx responses from the Linq API."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, *, retry_after: Optional[float] = None):
         self.status = status
         self.body = body
+        self.retry_after = retry_after  # set when Linq asks for a longer wait than the client's own
         super().__init__(f"Linq API error {status}: {body[:200]}")
 
 
@@ -66,7 +70,7 @@ class LinqClient:
         client: "Optional[httpx.AsyncClient]" = None,
     ) -> None:
         if not HTTPX_AVAILABLE:
-            raise RuntimeError("httpx is required for the Linq client. Run: pip install httpx")
+            raise RuntimeError("httpx is missing. Hermes 1.1.1 and later include it")
         self._token = token
         self._api_base = api_base.rstrip("/")
         self._timeout = timeout
@@ -104,26 +108,40 @@ class LinqClient:
         *,
         json_body: Optional[Dict[str, Any]] = None,
     ) -> "httpx.Response":
+        """Make a request, and repeat it after a 429, a 5xx or a lost connection.
+
+        A lost connection doesn't say if Linq handled the request, so the request
+        must be safe to repeat.
+        """
         url = f"{self._api_base}{path}"
+        maybe_handled = False
         for attempt in range(_MAX_RETRIES + 1):
-            resp = await self._client.request(
-                method,
-                url,
-                headers=self._headers(json_body=json_body is not None),
-                json=json_body,
-            )
-            # Honour 429 back-pressure with a bounded exponential backoff.
-            if resp.status_code == 429 and attempt < _MAX_RETRIES:
-                retry_after = 0.0
-                try:
-                    retry_after = float(resp.headers.get("retry-after") or 0)
-                except ValueError:
-                    retry_after = 0.0
-                delay = retry_after if retry_after > 0 else (_RETRY_DELAY_MS / 1000) * (2 ** attempt)
-                await asyncio.sleep(min(delay, 10.0))
-                continue
-            return resp
-        return resp  # pragma: no cover - unreachable, last response returned above
+            last = attempt == _MAX_RETRIES
+            retry_after = 0.0
+            try:
+                resp = await self._client.request(
+                    method,
+                    url,
+                    headers=self._headers(json_body=json_body is not None),
+                    json=json_body,
+                )
+            except httpx.TransportError:
+                if last:
+                    raise
+                maybe_handled = True
+            else:
+                if resp.is_success:
+                    return resp
+                retry_after = _retry_after(resp)
+                limited = resp.status_code == 429
+                maybe_handled = maybe_handled or resp.status_code >= 500
+                too_long = retry_after > _MAX_RETRY_WAIT_SECONDS
+                if last or too_long or not (limited or resp.status_code >= 500):
+                    # The caller may wait and send again only if nothing was sent yet.
+                    wait = retry_after if limited and not maybe_handled else 0
+                    raise LinqApiError(resp.status_code, _safe_text(resp), retry_after=wait or None)
+            await asyncio.sleep(retry_after or (_RETRY_DELAY_MS / 1000) * (2 ** attempt))
+        raise AssertionError("unreachable")  # pragma: no cover
 
     # -- outbound ---------------------------------------------------------
 
@@ -144,7 +162,8 @@ class LinqClient:
         if not parts:
             raise ValueError("send_message requires text or media_url")
 
-        message: Dict[str, Any] = {"parts": parts}
+        # Linq sends a message once per key, so _request can repeat this safely.
+        message: Dict[str, Any] = {"parts": parts, "idempotency_key": str(uuid.uuid4())}
         if reply_to_message_id:
             message["reply_to"] = {"message_id": reply_to_message_id}
 
@@ -153,8 +172,6 @@ class LinqClient:
             f"/chats/{_quote(chat_id)}/messages",
             json_body={"message": message},
         )
-        if not resp.is_success:
-            raise LinqApiError(resp.status_code, _safe_text(resp))
         data = _safe_json(resp)
         msg = data.get("message") if isinstance(data, dict) else None
         return {
@@ -209,13 +226,29 @@ class LinqClient:
         *,
         json_body: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """POST/DELETE a side-effect call (typing/read/reaction); never raises."""
+        """POST/DELETE a side-effect call (typing/read/reaction); never raises.
+
+        One short attempt: Hermes waits for some of these before it goes on.
+        """
         try:
-            resp = await self._request(method, path, json_body=json_body)
+            resp = await self._client.request(
+                method,
+                f"{self._api_base}{path}",
+                headers=self._headers(json_body=json_body is not None),
+                json=json_body,
+                timeout=_SIDE_EFFECT_TIMEOUT_SECONDS,
+            )
             return resp.is_success
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("[linq] %s %s failed: %s", method, path, exc)
             return False
+
+
+def _retry_after(resp: "httpx.Response") -> float:
+    try:
+        return max(0.0, float(resp.headers.get("retry-after") or 0))
+    except ValueError:
+        return 0.0
 
 
 def _quote(value: str) -> str:

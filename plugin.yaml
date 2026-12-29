@@ -20,15 +20,15 @@ requires_env:
     prompt: "Linq API token"
     url: "https://linqapp.com"
     password: true
+  - name: LINQ_WEBHOOK_SECRET
+    description: "Signing secret of your webhook in the Linq dashboard"
+    prompt: "Linq webhook signing secret"
+    password: true
 optional_env:
   - name: LINQ_FROM_PHONE
     description: "Linq number this agent sends from (E.164). Pins a multi-number account to one line."
     prompt: "Linq from-phone (E.164)"
     password: false
-  - name: LINQ_WEBHOOK_SECRET
-    description: "HMAC-SHA256 signing secret from your Linq dashboard webhook config"
-    prompt: "Linq webhook signing secret"
-    password: true
   - name: LINQ_WEBHOOK_PORT
     description: "Local port the webhook receiver listens on (default 8790)"
     prompt: "Webhook receiver port"
@@ -46,7 +46,7 @@ optional_env:
     prompt: "Linq API base URL"
     password: false
   - name: LINQ_SEND_READ_RECEIPTS
-    description: "Send read receipts + typing indicators on inbound (true/false, default true)"
+    description: "Send read receipts to allowed senders (true/false, default true)"
     prompt: "Send read receipts?"
     password: false
   - name: LINQ_ALLOWED_USERS
