@@ -22,6 +22,7 @@ _SPEC.loader.exec_module(linq_api)
 class SendMessageTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bodies = []
+        self.urls = []
         self.answers = []
         sleep = mock.patch.object(linq_api.asyncio, "sleep", mock.AsyncMock())
         self.sleep = sleep.start()
@@ -32,6 +33,7 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
 
     def answer(self, request):
         self.bodies.append(json.loads(request.content or "null"))
+        self.urls.append(str(request.url))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -76,6 +78,14 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
                 await self.client.send_message("c", text="hi")
             self.assertIsNone(raised.exception.retry_after)
 
+    async def test_an_unreadable_list_is_an_error(self):
+        for answer in (httpx.Response(200, text="<html>"), httpx.Response(200, json={"messages": None})):
+            self.answers = [answer, answer]
+            with self.assertRaises(RuntimeError):
+                await self.client.list_phone_numbers()
+            with self.assertRaises(RuntimeError):
+                await self.client.sent_in_thread("m")
+
     async def test_typing_is_tried_once(self):
         self.answers = [httpx.ConnectError("down")]
         self.assertFalse(await self.client.start_typing("c"))
@@ -90,6 +100,18 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(httpx.ConnectError):
             await self.client.send_message("c", text="hi")
         self.assertEqual(self.answers, [])
+
+    async def test_finds_its_own_message_in_a_thread(self):
+        theirs, mine = {"id": "a", "is_from_me": False}, {"id": "b", "is_from_me": True}
+        for status, messages, found in ((200, [mine, theirs], True), (200, [theirs], False), (404, [], False)):
+            self.answers = [httpx.Response(status, json={"messages": messages})]
+            self.assertIs(await self.client.sent_in_thread("a"), found)
+        self.assertTrue(self.urls[0].endswith("/v3/messages/a/thread?limit=100&order=desc"))
+
+    async def test_a_failed_thread_lookup_is_an_error(self):
+        self.answers = [httpx.Response(500)]
+        with self.assertRaises(linq_api.LinqApiError):
+            await self.client.sent_in_thread("a")
 
 
 if __name__ == "__main__":

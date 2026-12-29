@@ -20,6 +20,7 @@ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHAT = "8f392755-6865-4b18-880a-227f9d8b458f"
 PERSON = "+12025559876"
 LINE = "+12025551234"
+OTHER_LINE = "+12025551235"
 
 
 def load_adapter():
@@ -32,7 +33,7 @@ def load_adapter():
     return sys.modules["linq_plugin.adapter"]
 
 
-def received(parts=None, **chat):
+def received(parts=None, sender=PERSON, reply_to=None, **chat):
     return {
         "webhook_version": "2026-02-03",
         "event_type": "message.received",
@@ -40,8 +41,9 @@ def received(parts=None, **chat):
             "id": "89e3566e-1d13-49e5-a8ee-48490d5bfeb7",
             "chat": {"id": CHAT, "is_group": False, "owner_handle": {"handle": LINE}, **chat},
             "direction": "inbound",
-            "sender_handle": {"handle": PERSON},
+            "sender_handle": {"handle": sender},
             "parts": parts or [{"type": "text", "value": "Hello!"}],
+            "reply_to": reply_to and {"message_id": reply_to, "part_index": 0},
             "sent_at": "2026-02-05T19:31:13.074Z",
         },
     }
@@ -69,6 +71,8 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         adapter._client = mock.AsyncMock()
         adapter._client.send_message.return_value = {"message_id": "m"}
         adapter._client.start_typing.return_value = True
+        adapter._client.list_phone_numbers.return_value = [LINE, OTHER_LINE]
+        adapter._client.sent_in_thread.return_value = False
         adapter._is_sender_authorized = lambda *_args, **_kwargs: allowed
         adapter.handle_message = mock.AsyncMock()
         return adapter
@@ -161,6 +165,58 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             for clock.return_value in (100, 102, 111):
                 await adapter.send_typing(CHAT)
         self.assertEqual(adapter._client.start_typing.await_count, 2)
+
+    async def answers(self, adapter, text="Agent hi", mention=True, **message):
+        """Whether the agent gets a group message; returns the text it gets."""
+        part = {"type": "text", "value": text}
+        if mention:
+            part["mentions"] = [{"handle": LINE, "is_me": True, "range": [0, 5]}]
+        message.setdefault("is_group", True)
+        self.assertEqual(await self.deliver(adapter, received(parts=[part], **message)), 200)
+        call = adapter.handle_message.await_args
+        return call.args[0].text if call else None
+
+    async def test_group_answers_a_mention_a_wake_word_or_a_reply(self):
+        def group():
+            return self.adapter(allowed_users=[PERSON])
+
+        self.assertEqual(await self.answers(group()), "hi")
+        self.assertEqual(await self.answers(group(), "Hermes, hi", mention=False), "hi")
+        self.assertIsNone(await self.answers(group(), "hi", mention=False))
+        self.assertIsNone(await self.answers(group(), "hi", mention=False, reply_to="theirs"))
+        adapter = group()
+        adapter._client.sent_in_thread.return_value = True
+        self.assertEqual(await self.answers(adapter, "hi", mention=False, reply_to="mine"), "hi")
+        self.assertEqual(await self.answers(self.adapter(allowed_users=[PERSON], require_mention=False), "hi", False), "hi")
+
+    async def test_group_needs_a_sender_the_allowlist_names(self):
+        # Hermes authorizes the sender in all of these, as with a pairing or an allow-all setting.
+        self.assertIsNone(await self.answers(self.adapter()))
+        self.assertIsNone(await self.answers(self.adapter(allowed_users=["*"])))
+        self.assertIsNone(await self.answers(self.adapter(allowed_users=["+12025550000"])))
+        self.assertEqual(await self.answers(self.adapter(group_allow_from=PERSON)), "hi")
+        both = {"group_allow_from": ["+12025550000"], "allowed_users": [PERSON]}
+        self.assertIsNone(await self.answers(self.adapter(**both)))
+        with mock.patch.dict(os.environ, {"LINQ_ALLOWED_USERS": "+12025550000"}):
+            self.assertIsNone(await self.answers(self.adapter(allowed_users=[PERSON])))
+        self.assertIsNone(await self.answers(self.adapter(allowed=False, allowed_users=[PERSON])))
+        self.assertIsNotNone(await self.answers(self.adapter(), is_group=False))
+
+    async def test_group_ignores_the_accounts_own_numbers(self):
+        adapter = self.adapter(allowed_users=[OTHER_LINE])
+        self.assertIsNone(await self.answers(adapter, sender=OTHER_LINE))
+
+    async def test_ignores_a_chat_of_unknown_type(self):
+        for is_group in (None, "true"):
+            self.assertIsNone(await self.answers(self.adapter(allowed_users=[PERSON]), is_group=is_group))
+
+    async def test_a_failed_group_lookup_is_retried_by_linq(self):
+        adapter = self.adapter(allowed_users=[PERSON])
+        adapter._client.sent_in_thread.side_effect = [RuntimeError("Linq API error 500"), True]
+        payload = received(is_group=True, reply_to="mine")
+        self.assertEqual(await self.deliver(adapter, payload), 500)
+        self.assertEqual(await self.deliver(adapter, payload), 200)
+        self.assertEqual(adapter.handle_message.await_count, 1)
 
 
 if __name__ == "__main__":

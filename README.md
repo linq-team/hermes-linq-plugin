@@ -99,7 +99,10 @@ hermes linq status     # credential state + live connectivity probe
 ## Configuration
 
 Everything is configurable by environment variable, by `~/.hermes/config.yaml`,
-or in `~/.hermes/auth.json`. Precedence is **env → config.yaml → auth.json**.
+or in `~/.hermes/auth.json`. For the token, the from-phone, the webhook secret and
+the API base, the order is **env → config.yaml → auth.json**. For the webhook
+port, path and bind address, read receipts and the mention settings,
+`config.yaml` wins over the environment.
 
 ### `config.yaml`
 
@@ -112,7 +115,7 @@ platforms:
       webhook_port: 8790
       webhook_path: /linq/webhook
       send_read_receipts: true
-      require_mention: false
+      require_mention: true
       mention_patterns:
         - '(?<![\w@])@?hermes\b[,:\-]?'
 ```
@@ -131,8 +134,8 @@ platforms:
 | `LINQ_SEND_READ_RECEIPTS` | `true` | Send read receipts to allowed senders |
 | `LINQ_ALLOWED_USERS` | — | Comma-separated allowlist of E.164 senders |
 | `LINQ_ALLOW_ALL_USERS` | `false` | Allow any sender (dev only) |
-| `LINQ_REQUIRE_MENTION` | `false` | Gate group chats on a wake word |
-| `LINQ_MENTION_PATTERNS` | Hermes wake words | Group mention regexes |
+| `LINQ_REQUIRE_MENTION` | `true` | In a group, answer only messages meant for the agent |
+| `LINQ_MENTION_PATTERNS` | Hermes wake words | Regexes that count as a mention in a group |
 | `LINQ_HOME_CHANNEL` | — | Default chat id for cron / notification delivery |
 
 ## Authorization
@@ -148,6 +151,24 @@ The gateway denies unknown senders by default. Authorize them one of two ways:
 
 Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 
+## Group chats
+
+Add the agent's number to a group in iMessage. It answers a message when both
+are true:
+
+- **The allowlist names the sender**, in `LINQ_ALLOWED_USERS` or
+  `GATEWAY_ALLOWED_USERS`. Without those two, it is `group_allow_from`, or else
+  `allowed_users`, under `platforms.linq.extra` in `config.yaml`. `*`,
+  `LINQ_ALLOW_ALL_USERS` and an approved pairing open direct messages only. One
+  exception: when `LINQ_ALLOWED_USERS` is set, Hermes adds each person whose
+  pairing you approve to it, which also lets them use the agent in groups.
+- **The message is for the agent**: an iMessage mention of its number, a wake
+  word ("hermes", or your `mention_patterns`), or a reply in a thread where the
+  agent wrote one of the last 100 messages. Set `require_mention: false` to answer everything these people
+  write.
+
+It never answers another number of the same Linq account.
+
 ## Features
 
 - Real iMessage blue bubbles via the Linq API — no Mac
@@ -155,7 +176,7 @@ Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 - Repeated webhooks are answered once, and a retried send arrives once
 - Outbound text + media-by-URL, typing indicators, read receipts
 - Inbound image attachments downloaded locally for the vision tools
-- Group-chat mention gating (parity with the Photon / BlueBubbles channels)
+- Group chats, for people on the allowlist who mention the agent or reply to it
 - E.164 phone numbers treated as PII and redacted before reaching the LLM
 - Cron / `send_message` delivery, including out-of-process (`standalone_sender`)
 - Unified `hermes gateway setup` onboarding + a dedicated `hermes linq` CLI
@@ -178,23 +199,17 @@ Outbound:  agent → LinqClient (httpx) → Linq REST API → iMessage
 ## Development
 
 The security-critical and parsing logic lives in `signing.py` and `auth.py`,
-which import nothing from Hermes, so the test suite runs anywhere:
+which import nothing from Hermes. Tests that need `httpx` or Hermes are skipped
+where those are missing:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-`adapter.py`, `cli.py`, and `linq_api.py` import the host `gateway.*` package
-and Hermes' `BasePlatformAdapter`, so they exercise fully only inside a Hermes
-runtime.
+Run it with the Python that Hermes uses to run every test.
 
 ## Notes / assumptions to confirm against a live account
 
-- **Group detection.** Linq's documented `message.received` payload (mirrored
-  from the OpenClaw plugin) does not include a first-class chat-type field, so
-  `signing.is_group_chat()` infers group vs. DM from `is_group` / `group_id` /
-  `participants`. Confirm against a real Linq group webhook and tighten if Linq
-  exposes an explicit type.
 - **Outbound media.** Linq sends media by **public URL**, not multipart upload,
   so `send_image` forwards a URL and the standalone/cron path skips local files
   with a logged note. If your Linq plan offers an upload endpoint, wire it into

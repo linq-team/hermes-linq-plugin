@@ -19,8 +19,8 @@ Outbound:
     sidecar.  Every ``send`` / ``send_image`` / ``send_typing`` call is a
     direct ``httpx`` request to ``https://api.linqapp.com/api/partner/v3``.
 
-Configuration precedence is env var → ``config.yaml`` (``platforms.linq.extra``)
-→ ``~/.hermes/auth.json``, matching every other Hermes platform.
+The README lists the settings and which of the environment, ``config.yaml``
+(``platforms.linq.extra``) and ``~/.hermes/auth.json`` wins.
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.platforms._shared import platform_gate_env
 from gateway.platforms.helpers import MessageDeduplicator, authorization_ready
 
 from . import auth as linq_auth
@@ -83,6 +84,12 @@ _IMAGE_PREFIXES = ("image/",)
 # two seconds, so most of those calls are skipped.
 _TYPING_REFRESH_SECONDS = 60
 _TYPING_RETRY_SECONDS = 10
+
+# Linq waits 10 seconds for a webhook's answer, so a lookup must take less.
+_GROUP_LOOKUP_SECONDS = 8
+
+# How long to trust the list of the account's own numbers.
+_OWN_NUMBERS_SECONDS = 3600
 
 
 # ---------------------------------------------------------------------------
@@ -186,11 +193,12 @@ class LinqAdapter(BasePlatformAdapter):
             _srr = os.getenv("LINQ_SEND_READ_RECEIPTS")
         self._send_read_receipts = signing.coerce_bool(_srr, default=True)
 
-        # Group-chat mention gating (parity with Photon / BlueBubbles).
+        # In a group, answer only messages meant for the agent.  Photon and
+        # BlueBubbles have the same settings, but there the default is false.
         _require_mention = extra.get("require_mention")
         if _require_mention is None:
             _require_mention = os.getenv("LINQ_REQUIRE_MENTION")
-        self.require_mention = signing.coerce_bool(_require_mention, default=False)
+        self.require_mention = signing.coerce_bool(_require_mention, default=True)
         self._mention_patterns = signing.compile_mention_patterns(
             extra["mention_patterns"]
             if "mention_patterns" in extra
@@ -204,6 +212,8 @@ class LinqAdapter(BasePlatformAdapter):
         self._handling: "set[str]" = set()
         self._typing_since: Dict[str, float] = {}
         self._read_receipts: "set[asyncio.Task]" = set()
+        self._own_numbers: "set[str]" = set()
+        self._own_numbers_until = 0.0
 
     # -- Connection lifecycle ---------------------------------------------
 
@@ -378,21 +388,29 @@ class LinqAdapter(BasePlatformAdapter):
         if not text.strip() and not media:
             return
 
-        chat_type = "group" if signing.is_group_chat(data) else "dm"
-
-        # Group-mention gating (parity with Photon / BlueBubbles). DMs are
-        # never gated; group messages are dropped unless they hit a wake word,
-        # and the leading wake word is stripped from the ones that do.
-        if chat_type == "group" and self.require_mention:
-            if not signing.message_matches_mention(text, self._mention_patterns):
-                logger.debug("[linq] ignoring group message (require_mention, no match)")
-                return
-            text = signing.clean_mention_text(text, self._mention_patterns)
+        is_group = data.get("is_group")
+        if not isinstance(is_group, bool):
+            # A guess could treat a group like a direct message.
+            logger.warning("[linq] ignoring a message: Linq did not say if its chat is a group")
+            return
+        chat_type = "group" if is_group else "dm"
 
         # A stranger must not see that the message was read, or make us download
-        # files.  Their message still goes to Hermes, which may offer pairing.
+        # files.  In a direct message their text still goes to Hermes, which may
+        # offer pairing.
         await authorization_ready(self)
         allowed = self._is_sender_authorized(sender, chat_type, chat_id) is True
+
+        if is_group:
+            if not allowed or not self._is_named_sender(sender):
+                logger.debug("[linq] ignoring group message from %s (not in the allowlist)", _redact(sender))
+                return
+            # On a failure this raises, and Linq delivers the message again.
+            if not await asyncio.wait_for(self._is_for_agent(sender, message, text), _GROUP_LOOKUP_SECONDS):
+                logger.debug("[linq] ignoring group message (not for the agent)")
+                return
+            text = signing.extract_text(signing.strip_own_mention(parts))
+            text = signing.clean_mention_text(text, self._mention_patterns)
 
         # Read receipt (best-effort, fire-and-forget).
         if allowed and self._send_read_receipts and self._client is not None:
@@ -426,7 +444,7 @@ class LinqAdapter(BasePlatformAdapter):
 
         source = self.build_source(
             chat_id=chat_id,
-            chat_name=sender,
+            chat_name=None if is_group else sender,
             chat_type=chat_type,
             user_id=sender,
             user_name=sender,
@@ -444,6 +462,38 @@ class LinqAdapter(BasePlatformAdapter):
             reply_to_message_id=reply_to,
         )
         await self.handle_message(event)
+
+    def _is_named_sender(self, sender: str) -> bool:
+        """Whether an allowlist names this person.
+
+        Hermes also admits people into groups through pairing, ``*`` and the
+        allow-all settings.  Those are meant for direct messages, and here must
+        not let the agent answer in every group its number is added to.
+        """
+        named = set()
+        for variable in ("LINQ_ALLOWED_USERS", "GATEWAY_ALLOWED_USERS"):
+            named |= signing.parse_allowlist(platform_gate_env(variable))
+        # Hermes reads config.yaml only when neither variable is set.
+        extra = self.config.extra or {}
+        for key in ("group_allow_from", "allowed_users"):
+            named = named or signing.parse_allowlist(extra.get(key))
+        return sender in named
+
+    async def _is_for_agent(self, sender: str, message: Dict[str, Any], text: str) -> bool:
+        """Whether to answer a group message: a mention, a wake word or a reply to the agent."""
+        if time.monotonic() >= self._own_numbers_until:
+            self._own_numbers = set(await self._client.list_phone_numbers())
+            self._own_numbers_until = time.monotonic() + _OWN_NUMBERS_SECONDS
+        if sender in self._own_numbers:
+            return False  # another of the account's agents; the two could answer each other forever
+        if not self.require_mention or signing.mentions_me(message.get("parts") or []):
+            return True
+        if signing.message_matches_mention(text, self._mention_patterns):
+            return True
+        # iMessage links a reply to the first message of its thread, which is often
+        # the person's message that the agent answered.  So look at the whole thread.
+        replied_to = (message.get("reply_to") or {}).get("message_id")
+        return bool(replied_to) and await self._client.sent_in_thread(replied_to)
 
     async def _ingest_media(
         self,
@@ -563,13 +613,16 @@ class LinqAdapter(BasePlatformAdapter):
             await self._client.stop_typing(chat_id)
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
-        """Linq chat ids are opaque tokens; surface what we have.
-
-        Linq's inbound payloads identify peers by phone number but address
-        chats by ``chat_id``, so we can't cheaply resolve a display name here.
-        """
-        chat_type = "group" if signing.is_group_chat({"chat_id": chat_id}) else "dm"
-        return {"name": chat_id, "type": chat_type, "id": chat_id}
+        try:
+            chat = await self._client.get_chat(chat_id) if self._client is not None else {}
+        except Exception as exc:
+            logger.debug("[linq] get_chat_info failed: %s", exc)
+            chat = {}
+        return {
+            "name": chat.get("display_name") or chat_id,
+            "type": "group" if chat.get("is_group") else "dm",
+            "id": chat_id,
+        }
 
 
 # ---------------------------------------------------------------------------

@@ -12,7 +12,9 @@ Endpoints (base: ``https://api.linqapp.com/api/partner/v3``)::
     POST /chats/{chat_id}/typing        start a typing indicator
     POST /chats/{chat_id}/read          mark the chat read
     POST /messages/{message_id}/reactions   add/remove a tapback
-    GET  /phonenumbers                  list the account's Linq numbers (probe)
+    GET  /messages/{message_id}/thread  read a thread of replies
+    GET  /chats/{chat_id}               read a chat's name and type
+    GET  /phone_numbers                 list the account's Linq numbers
 
 Auth is a bearer token (``LINQ_API_TOKEN``).
 """
@@ -204,18 +206,45 @@ class LinqClient:
         )
 
     async def list_phone_numbers(self, *, timeout: Optional[float] = None) -> List[str]:
-        """Return the account's Linq phone numbers (used by the connectivity probe)."""
+        """Return the account's Linq phone numbers."""
+        numbers = await self._get_list("/phone_numbers", "phone_numbers", timeout=timeout)
+        return [str(n.get("phone_number")) for n in numbers if isinstance(n, dict) and n.get("phone_number")]
+
+    async def get_chat(self, chat_id: str) -> Dict[str, Any]:
+        return await self._get(f"/chats/{_quote(chat_id)}")
+
+    async def sent_in_thread(self, message_id: str) -> bool:
+        """Whether this number sent any of the last 100 messages in the thread of ``message_id``."""
+        try:
+            messages = await self._get_list(
+                f"/messages/{_quote(message_id)}/thread", "messages", params={"limit": 100, "order": "desc"}
+            )
+        except LinqApiError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return any(m.get("is_from_me") is True for m in messages if isinstance(m, dict))
+
+    async def _get_list(self, path: str, key: str, **options: Any) -> list:
+        """GET a list. An answer without one is an error, because an empty list would look like a real answer."""
+        items = (await self._get(path, **options)).get(key)
+        if not isinstance(items, list):
+            raise RuntimeError(f"Linq API sent no {key}")
+        return items
+
+    async def _get(
+        self, path: str, *, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
         resp = await self._client.request(
             "GET",
-            f"{self._api_base}/phonenumbers",
+            f"{self._api_base}{path}",
             headers=self._headers(json_body=False),
+            params=params,
             timeout=timeout or self._timeout,
         )
         if not resp.is_success:
             raise LinqApiError(resp.status_code, _safe_text(resp))
-        data = _safe_json(resp)
-        numbers = (data or {}).get("phone_numbers") or []
-        return [str(n.get("phone_number")) for n in numbers if isinstance(n, dict) and n.get("phone_number")]
+        return _safe_json(resp)
 
     # -- side-effect helper ----------------------------------------------
 

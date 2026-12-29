@@ -9,7 +9,7 @@ Subcommands::
     status           show credential state and run a connectivity probe
     webhook show     print the local webhook URL to register in the Linq
                      dashboard, plus a generated signing-secret reminder
-    probe            hit GET /phonenumbers to confirm the token works
+    probe            hit GET /phone_numbers to confirm the token works
 
 Linq webhooks are registered in the Linq dashboard (Linq POSTs to a URL you
 control), so there is no API-side ``webhook register`` verb the way Photon
@@ -45,7 +45,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p_setup.add_argument("--phone", default=None, help="Your Linq from-phone (E.164, e.g. +15551234567)")
 
     subs.add_parser("status", help="Show credential state and probe connectivity")
-    subs.add_parser("probe", help="Confirm the API token works (GET /phonenumbers)")
+    subs.add_parser("probe", help="Confirm the API token works (GET /phone_numbers)")
 
     p_hook = subs.add_parser("webhook", help="Webhook registration help")
     hook_subs = p_hook.add_subparsers(dest="linq_webhook_command", required=False)
