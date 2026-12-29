@@ -64,6 +64,12 @@ hermes linq webhook show --public-url https://your-public-host
 # → register  https://your-public-host/linq/webhook?version=2026-02-03  in the Linq dashboard
 ```
 
+Choose the events `message.received` and `reaction.added`. A webhook from before
+the plugin handled reactions lacks the second one: without it everything else
+works, but the agent doesn't see reactions. Add it in the dashboard, or through the
+[API](https://docs.linqapp.com/channel/imessage/guides/webhooks) by sending the
+whole new list as `subscribed_events` to `PUT /v3/webhook-subscriptions/{id}`.
+
 The adapter accepts both Linq webhook payload versions, `2025-01-01` and
 `2026-02-03`, and tells them apart by the `webhook_version` field on each
 payload. We recommend keeping `?version=2026-02-03` on the URL: without it,
@@ -170,12 +176,26 @@ are true:
 
 It never answers another number of the same Linq account.
 
+## Reactions
+
+- **The agent reacts.** Its `linq_react` tool puts any emoji on the message it is
+  answering, or on an earlier one, and can change or remove it. ❤️ 👍 👎 😂 ‼️ ❓
+  are iMessage's own tapbacks. It still answers with a text too: Hermes expects one.
+- **People react to the agent.** When someone reacts to one of its messages, the
+  agent gets `reaction:added:👍` with the text of that message, and may answer.
+  In a group this needs no mention, but the allowlist must name the person.
+
+It never reacts by itself, for example to show that it is working. The agent
+doesn't see reactions to other people's messages, removed reactions, stickers or
+image tapbacks, and can't send stickers or image tapbacks.
+
 ## Features
 
 - Real iMessage blue bubbles via the Linq API — no Mac
 - Inbound via HMAC-SHA256 signed webhooks (replay-protected, 5-min drift window)
 - Repeated webhooks are answered once, and a retried send arrives once
 - Outbound text + media-by-URL, typing indicators, read receipts
+- Reactions (tapbacks), both ways
 - Inbound image attachments downloaded locally for the vision tools
 - Group chats, for people on the allowlist who mention the agent or reply to it
 - E.164 phone numbers treated as PII and redacted before reaching the LLM

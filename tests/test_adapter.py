@@ -53,6 +53,22 @@ def received(parts=None, sender=PERSON, reply_to=None, **chat):
     }
 
 
+def reacted(**data):
+    return {
+        "webhook_version": "2026-02-03",
+        "event_type": "reaction.added",
+        "data": {
+            "chat_id": CHAT,
+            "message_id": "69a37c7d-af4f-4b5e-af42-e28e98ce873a",
+            "reaction_type": "like",
+            "custom_emoji": None,
+            "is_from_me": False,
+            "from_handle": {"handle": PERSON},
+            **data,
+        },
+    }
+
+
 @unittest.skipIf(PlatformConfig is None, "Hermes is not installed")
 class AdapterTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -81,12 +97,12 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         adapter.handle_message = mock.AsyncMock()
         return adapter
 
-    async def deliver(self, adapter, payload):
+    async def deliver(self, adapter, payload, event_id="event"):
         body = json.dumps(payload).encode()
         timestamp = str(int(time.time()))
-        digest = hmac.new(b"secret", f"event.{timestamp}.".encode() + body, hashlib.sha256).digest()
+        digest = hmac.new(b"secret", f"{event_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
         signature = "v1," + base64.b64encode(digest).decode()
-        headers = {"webhook-id": "event", "webhook-timestamp": timestamp, "webhook-signature": signature}
+        headers = {"webhook-id": event_id, "webhook-timestamp": timestamp, "webhook-signature": signature}
         request = mock.Mock(headers=headers)
         request.read = mock.AsyncMock(return_value=body)
         return (await adapter._handle_webhook(request)).status
@@ -215,6 +231,67 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
     async def test_ignores_a_chat_of_unknown_type(self):
         for is_group in (None, "true"):
             self.assertIsNone(await self.answers(self.adapter(allowed_users=[PERSON]), is_group=is_group))
+
+    def reacting(self, is_group=False, message=None, **extra):
+        adapter = self.adapter(allowed_users=[PERSON], **extra)
+        adapter._client.get_chat.return_value = {"is_group": is_group}
+        parts = [{"type": "text", "value": "Lunch at noon?"}]
+        mine = {"is_from_me": True, "chat_id": CHAT, "from_handle": {"handle": LINE}, "parts": parts}
+        adapter._client.get_message.return_value = mine if message is None else message
+        return adapter
+
+    async def test_the_agent_gets_a_reaction_to_its_message(self):
+        custom = {"reaction_type": "custom", "custom_emoji": "🎉"}
+        for is_group, reaction, emoji in ((False, {}, "👍"), (True, {}, "👍"), (False, custom, "🎉")):
+            adapter = self.reacting(is_group)
+            self.assertEqual(await self.deliver(adapter, reacted(**reaction)), 200)
+            [event] = adapter.handle_message.await_args.args
+            self.assertEqual(event.text, f"reaction:added:{emoji}")
+            self.assertEqual((event.reply_to_text, event.reply_to_is_own_message), ("Lunch at noon?", True))
+            self.assertEqual(event.source.chat_type, "group" if is_group else "dm")
+            self.assertIsNone(event.message_id)
+
+    async def test_ignores_other_reactions(self):
+        theirs = {"is_from_me": False, "chat_id": CHAT}
+        other_line = {"is_from_me": True, "chat_id": CHAT, "from_handle": {"handle": OTHER_LINE}}
+        stranger = {"from_handle": {"handle": "+12025550000"}}
+        own = {"from_handle": {"handle": OTHER_LINE}}
+        not_allowed = self.reacting()
+        not_allowed._is_sender_authorized = lambda *_args, **_kwargs: None
+        for name, adapter, reaction in (
+            ("to a person's message", self.reacting(message=theirs), {}),
+            ("to a message Linq doesn't know", self.reacting(message={}), {}),
+            ("to another number of the account", self.reacting(message=other_line), {}),
+            ("by the agent", self.reacting(), {"is_from_me": True}),
+            ("by someone who isn't allowed", not_allowed, {}),
+            ("by someone the allowlist doesn't name, in a group", self.reacting(is_group=True), stranger),
+            ("by another agent of the account", self.reacting(is_group=True, group_allow_from=[OTHER_LINE]), own),
+            ("in a chat of unknown type", self.reacting(is_group=None), {}),
+            ("a sticker", self.reacting(), {"reaction_type": "sticker"}),
+            ("an image", self.reacting(), {"reaction_type": "custom"}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(await self.deliver(adapter, reacted(**reaction)), 200)
+                adapter.handle_message.assert_not_awaited()
+
+    async def test_a_reaction_is_handled_once_and_can_be_set_again(self):
+        adapter = self.reacting()
+        adapter._client.get_message.side_effect = [RuntimeError("Linq API error 500"), *[mock.DEFAULT] * 2]
+        for event_id, status in (("a", 500), ("a", 200), ("a", 200), ("b", 200)):
+            self.assertEqual(await self.deliver(adapter, reacted(), event_id), status)
+        self.assertEqual(adapter.handle_message.await_count, 2)
+
+    async def test_removes_the_reaction_the_message_has(self):
+        theirs, sticker = {"is_me": False, "type": "love"}, {"is_me": True, "type": "sticker"}
+        mine = {"is_me": True, "type": "custom", "custom_emoji": "🎉"}
+        message = {"chat_id": CHAT, "parts": [{"reactions": [theirs, sticker, mine]}]}
+        adapter = self.reacting(message=message)
+        self.assertTrue((await adapter.remove_reaction(CHAT, "m"))["success"])
+        adapter._client.send_reaction.assert_awaited_once_with("m", "🎉", operation="remove")
+        message["parts"][0]["reactions"].remove(mine)
+        self.assertIn("no reaction", (await adapter.remove_reaction(CHAT, "m"))["error"])
+        self.assertIn("no such message", (await adapter.add_reaction("another chat", "👍", "m"))["error"])
+        self.assertEqual(adapter._client.send_reaction.await_count, 1)
 
     async def test_a_failed_group_lookup_is_retried_by_linq(self):
         adapter = self.adapter(allowed_users=[PERSON])

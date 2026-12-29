@@ -12,6 +12,7 @@ Endpoints (base: ``https://api.linqapp.com/api/partner/v3``)::
     POST /chats/{chat_id}/typing        start a typing indicator
     POST /chats/{chat_id}/read          mark the chat read
     POST /messages/{message_id}/reactions   add/remove a tapback
+    GET  /messages/{message_id}         read a message and its reactions
     GET  /messages/{message_id}/thread  read a thread of replies
     GET  /chats/{chat_id}               read a chat's name and type
     GET  /phone_numbers                 list the account's Linq numbers
@@ -41,8 +42,8 @@ _RETRY_DELAY_MS = 500
 _MAX_RETRY_WAIT_SECONDS = 10.0
 _SIDE_EFFECT_TIMEOUT_SECONDS = 5.0
 
-# Reactions Linq's tapback API understands.
-REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
+# iMessage's six standard tapbacks. Every other emoji is a "custom" one.
+TAPBACKS = {"love": "❤️", "like": "👍", "dislike": "👎", "laugh": "😂", "emphasize": "‼️", "question": "❓"}
 
 
 class LinqApiError(RuntimeError):
@@ -190,20 +191,23 @@ class LinqClient:
     async def mark_read(self, chat_id: str) -> bool:
         return await self._fire_and_forget("POST", f"/chats/{_quote(chat_id)}/read")
 
-    async def send_reaction(
-        self,
-        message_id: str,
-        reaction_type: str,
-        *,
-        operation: str = "add",
-    ) -> bool:
-        if reaction_type not in REACTION_TYPES:
-            raise ValueError(f"unknown reaction type: {reaction_type}")
-        return await self._fire_and_forget(
-            "POST",
-            f"/messages/{_quote(message_id)}/reactions",
-            json_body={"operation": operation, "type": reaction_type},
-        )
+    async def send_reaction(self, message_id: str, emoji: str, *, operation: str = "add") -> None:
+        """Add or remove a tapback. Linq keeps one per person, so a new one replaces the last."""
+        plain = emoji.replace("\ufe0f", "")  # ❤ and ❤️ are the same tapback
+        kind = next((name for name, tapback in TAPBACKS.items() if tapback.replace("\ufe0f", "") == plain), "custom")
+        body = {"operation": operation, "type": kind}
+        if kind == "custom":
+            body["custom_emoji"] = emoji
+        await self._request("POST", f"/messages/{_quote(message_id)}/reactions", json_body=body)
+
+    async def get_message(self, message_id: str) -> Dict[str, Any]:
+        """Return a message, or ``{}`` if Linq doesn't know it."""
+        try:
+            return await self._get(f"/messages/{_quote(message_id)}")
+        except LinqApiError as exc:
+            if exc.status == 404:
+                return {}
+            raise
 
     async def list_phone_numbers(self, *, timeout: Optional[float] = None) -> List[str]:
         """Return the account's Linq phone numbers."""
@@ -248,14 +252,8 @@ class LinqClient:
 
     # -- side-effect helper ----------------------------------------------
 
-    async def _fire_and_forget(
-        self,
-        method: str,
-        path: str,
-        *,
-        json_body: Optional[Dict[str, Any]] = None,
-    ) -> bool:
-        """POST/DELETE a side-effect call (typing/read/reaction); never raises.
+    async def _fire_and_forget(self, method: str, path: str) -> bool:
+        """POST/DELETE a side-effect call (typing/read); never raises.
 
         One short attempt: Hermes waits for some of these before it goes on.
         """
@@ -263,14 +261,19 @@ class LinqClient:
             resp = await self._client.request(
                 method,
                 f"{self._api_base}{path}",
-                headers=self._headers(json_body=json_body is not None),
-                json=json_body,
+                headers=self._headers(json_body=False),
                 timeout=_SIDE_EFFECT_TIMEOUT_SECONDS,
             )
             return resp.is_success
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("[linq] %s %s failed: %s", method, path, exc)
             return False
+
+
+def reaction_emoji(reaction: Dict[str, Any], type_key: str = "type") -> Optional[str]:
+    """The emoji of a tapback. None for a sticker or an image, which have none."""
+    kind = reaction.get(type_key)
+    return reaction.get("custom_emoji") if kind == "custom" else TAPBACKS.get(kind)
 
 
 def _retry_after(resp: "httpx.Response") -> float:

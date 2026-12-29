@@ -25,11 +25,12 @@ The README lists the settings and which of the environment, ``config.yaml``
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 try:
     import httpx
@@ -57,7 +58,7 @@ from gateway.platforms.helpers import MessageDeduplicator, authorization_ready
 
 from . import auth as linq_auth
 from . import signing
-from .linq_api import DEFAULT_API_BASE, LinqClient
+from .linq_api import DEFAULT_API_BASE, LinqClient, reaction_emoji
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,9 @@ _TYPING_RETRY_SECONDS = 10
 
 # Linq waits 10 seconds for a webhook's answer, so a lookup must take less.
 _GROUP_LOOKUP_SECONDS = 8
+
+# The agent waits for its reaction, so a lost connection must not hold it up for long.
+_REACTION_SECONDS = 30
 
 # How long to trust the list of the account's own numbers.
 _OWN_NUMBERS_SECONDS = 3600
@@ -208,6 +212,7 @@ class LinqAdapter(BasePlatformAdapter):
         # Runtime state.
         self._runner: "Optional[web.AppRunner]" = None
         self._client: Optional[LinqClient] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
         self._handling: "set[str]" = set()
         self._typing_since: Dict[str, float] = {}
@@ -256,6 +261,7 @@ class LinqAdapter(BasePlatformAdapter):
             return False
 
         self._client = LinqClient(self._token, api_base=self._api_base)
+        self._loop = asyncio.get_running_loop()
         self._mark_connected()
         logger.info(
             "[linq] connected — webhook at %s:%d%s (outbound via %s)",
@@ -299,27 +305,20 @@ class LinqAdapter(BasePlatformAdapter):
             logger.warning("[linq] rejected webhook with bad signature")
             return web.Response(status=401, text="invalid signature")
 
-        import json
-
         try:
             payload = json.loads(body or b"{}")
         except json.JSONDecodeError:
             return web.Response(status=400, text="invalid json")
 
         event_type = payload.get("event_type") or payload.get("event")
+        if event_type == "reaction.added":
+            # A person can set the same reaction again, so only the event's id tells a repeat.
+            event_id = request.headers["webhook-id"]
+            return await self._handle_once(event_id, lambda: self._dispatch_reaction(payload.get("data") or {}))
         if event_type != "message.received":
-            # Acknowledge reactions / delivery receipts / future event types
-            # with 200 so Linq doesn't retry them.  Log the interesting ones.
-            if event_type == "reaction.received":
-                data = payload.get("data") or {}
-                if not data.get("is_from_me"):
-                    reaction = data.get("reaction") or {}
-                    logger.debug(
-                        "[linq] reaction %s %s from=%s msg=%s",
-                        reaction.get("operation"), reaction.get("type"),
-                        _redact(data.get("from")), data.get("message_id"),
-                    )
-            elif event_type == "message.delivery_status":
+            # Acknowledge delivery receipts / future event types with 200 so
+            # Linq doesn't retry them.  Log the interesting ones.
+            if event_type == "message.delivery_status":
                 data = payload.get("data") or {}
                 logger.debug(
                     "[linq] delivery %s msg=%s", data.get("status"), data.get("message_id")
@@ -334,25 +333,29 @@ class LinqAdapter(BasePlatformAdapter):
         msg_id = message.get("id")
         if not msg_id:
             return web.Response(status=400, text="missing message.id")
-        if msg_id in self._handling:
+        return await self._handle_once(msg_id, lambda: self._dispatch_inbound(data, raw=payload.get("data") or {}))
+
+    async def _handle_once(self, key: str, dispatch: Callable[[], Awaitable[None]]) -> "web.Response":
+        """Run ``dispatch``, unless this delivery repeats one that was handled."""
+        if key in self._handling:
             # Linq gave up waiting for our first answer.  That attempt can still
             # fail, so don't accept the message yet.
             return web.Response(status=503, text="in progress")
-        if self._dedup.is_duplicate(msg_id):
+        if self._dedup.is_duplicate(key):
             return web.Response(text="ok (dup)")
 
-        self._handling.add(msg_id)
+        self._handling.add(key)
         try:
-            await self._dispatch_inbound(data, raw=payload.get("data") or {})
+            await dispatch()
         except BaseException as exc:
             # Forget the id and fail, so that Linq delivers the message again.
-            self._dedup.discard(msg_id)
+            self._dedup.discard(key)
             if not isinstance(exc, Exception):
                 raise
             logger.exception("[linq] inbound dispatch failed")
             return web.Response(status=500, text="dispatch failed")
         finally:
-            self._handling.discard(msg_id)
+            self._handling.discard(key)
         return web.Response(text="ok")
 
     async def _dispatch_inbound(self, data: Dict[str, Any], raw: Optional[Dict[str, Any]] = None) -> None:
@@ -462,6 +465,58 @@ class LinqAdapter(BasePlatformAdapter):
         )
         await self.handle_message(event)
 
+    async def _dispatch_reaction(self, data: Dict[str, Any]) -> None:
+        """Tell the agent that a person reacted to one of its messages."""
+        # On a failure this raises, and Linq delivers the reaction again.
+        event = await asyncio.wait_for(self._reaction_event(data), _GROUP_LOOKUP_SECONDS)
+        if event is not None:
+            await self.handle_message(event)
+
+    async def _reaction_event(self, data: Dict[str, Any]) -> Optional[MessageEvent]:
+        sender = str((data.get("from_handle") or {}).get("handle") or data.get("from") or "")
+        chat_id, message_id = str(data.get("chat_id") or ""), str(data.get("message_id") or "")
+        emoji = reaction_emoji(data, "reaction_type")
+        if data.get("is_from_me") is not False or not (sender and chat_id and message_id and emoji):
+            return None
+        await authorization_ready(self)
+        # The webhook doesn't say if the chat is a group, or who wrote the message.
+        is_group = (await self._client.get_chat(chat_id)).get("is_group")
+        if not isinstance(is_group, bool):
+            return None
+        chat_type = "group" if is_group else "dm"
+        if self._is_sender_authorized(sender, chat_type, chat_id) is not True:
+            return None
+        if is_group and (not self._is_named_sender(sender) or await self._is_own_number(sender)):
+            return None
+        message = await self._client.get_message(message_id)
+        author = (message.get("from_handle") or {}).get("handle")
+        if message.get("is_from_me") is not True or (self._from_phone and author not in (None, self._from_phone)):
+            return None
+        # No message id: a reaction can't be replied or reacted to.
+        source = self.build_source(
+            chat_id=chat_id,
+            chat_name=None if is_group else sender,
+            chat_type=chat_type,
+            user_id=sender,
+            user_name=sender,
+        )
+        return MessageEvent(
+            text=f"reaction:added:{emoji}",  # what Hermes' Photon channel sends
+            source=source,
+            raw_message=data,
+            reply_to_message_id=message_id,
+            reply_to_text=signing.extract_text(message.get("parts") or []) or None,
+            reply_to_is_own_message=True,
+            reply_expected=False,  # lets the agent answer NO_REPLY, which sends nothing
+        )
+
+    async def _is_own_number(self, sender: str) -> bool:
+        """Whether this is another of the account's agents. Two could answer each other forever."""
+        if time.monotonic() >= self._own_numbers_until:
+            self._own_numbers = set(await self._client.list_phone_numbers())
+            self._own_numbers_until = time.monotonic() + _OWN_NUMBERS_SECONDS
+        return sender in self._own_numbers
+
     def _is_named_sender(self, sender: str) -> bool:
         """Whether an allowlist names this person.
 
@@ -480,11 +535,8 @@ class LinqAdapter(BasePlatformAdapter):
 
     async def _is_for_agent(self, sender: str, message: Dict[str, Any], text: str) -> bool:
         """Whether to answer a group message: a mention, a wake word or a reply to the agent."""
-        if time.monotonic() >= self._own_numbers_until:
-            self._own_numbers = set(await self._client.list_phone_numbers())
-            self._own_numbers_until = time.monotonic() + _OWN_NUMBERS_SECONDS
-        if sender in self._own_numbers:
-            return False  # another of the account's agents; the two could answer each other forever
+        if await self._is_own_number(sender):
+            return False
         if not self.require_mention or signing.mentions_me(message.get("parts") or []):
             return True
         if signing.message_matches_mention(text, self._mention_patterns):
@@ -611,6 +663,35 @@ class LinqAdapter(BasePlatformAdapter):
         if self._typing_since.pop(chat_id, None) is not None and self._client is not None:
             await self._client.stop_typing(chat_id)
 
+    async def add_reaction(self, chat_id: str, emoji: str, message_id: str) -> Dict[str, Any]:
+        return await self._react(chat_id, message_id, emoji)
+
+    async def remove_reaction(self, chat_id: str, message_id: str) -> Dict[str, Any]:
+        return await self._react(chat_id, message_id, None)
+
+    async def _react(self, chat_id: str, message_id: str, emoji: Optional[str]) -> Dict[str, Any]:
+        """Set the agent's reaction, or remove it when there is no emoji."""
+        try:
+            if self._client is None:
+                raise RuntimeError("Linq adapter not connected")
+            message = await self._client.get_message(message_id)
+            if message.get("chat_id") != chat_id:
+                raise ValueError("this chat has no such message")
+            if emoji:
+                await self._client.send_reaction(message_id, emoji)
+            else:
+                # Linq must be told which one to remove, and the message knows it even after a restart.
+                part = (message.get("parts") or [{}])[0]
+                mine = [reaction_emoji(r) for r in part.get("reactions") or [] if r.get("is_me")]
+                mine = [tapback for tapback in mine if tapback]
+                if not mine:
+                    raise ValueError("you have no reaction on that message; a new one can take a few seconds to show")
+                await self._client.send_reaction(message_id, mine[0], operation="remove")
+        except Exception as exc:
+            logger.warning("[linq] reaction failed: %s: %s", type(exc).__name__, exc)
+            return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"success": True, "message_id": message_id}
+
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         try:
             chat = await self._client.get_chat(chat_id) if self._client is not None else {}
@@ -679,16 +760,69 @@ async def _standalone_send(
 
 
 # ---------------------------------------------------------------------------
+# The agent's tool for reactions.  Hermes has no tool that calls an adapter's
+# add_reaction and remove_reaction.
+
+_REACT_TOOL = {
+    "name": "linq_react",
+    "description": "React to a message in this iMessage chat with an emoji (a tapback), or remove your reaction.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "emoji": {
+                "type": "string",
+                "description": "One emoji. It replaces your last reaction; an empty string removes it.",
+            },
+            "message_id": {
+                "type": "string",
+                "description": (
+                    "Optional: a message_id that an earlier call returned. "
+                    "Without it, the message you are answering."
+                ),
+            },
+        },
+        "required": ["emoji"],
+    },
+}
+
+
+def _react_tool(adapter: Optional[LinqAdapter], args: Dict[str, Any]) -> str:
+    """Runs in the agent's thread; the adapter's client belongs to the gateway's event loop."""
+    from gateway.session_context import get_session_env
+
+    message_id = args.get("message_id") or get_session_env("HERMES_SESSION_MESSAGE_ID")
+    if adapter is None or adapter._loop is None or get_session_env("HERMES_SESSION_PLATFORM") != "linq":
+        return json.dumps({"success": False, "error": "this works only in a Linq chat"})
+    if not message_id:
+        return json.dumps({"success": False, "error": "there is no message to react to; pass a message_id"})
+    chat_id, emoji = get_session_env("HERMES_SESSION_CHAT_ID"), (args.get("emoji") or "").strip()
+    call = adapter.add_reaction(chat_id, emoji, message_id) if emoji else adapter.remove_reaction(chat_id, message_id)
+    future = asyncio.run_coroutine_threadsafe(call, adapter._loop)
+    try:
+        return json.dumps(future.result(_REACTION_SECONDS))
+    except TimeoutError:
+        future.cancel()
+        return json.dumps({"success": False, "error": "Linq did not answer in time"})
+
+
+# ---------------------------------------------------------------------------
 # Plugin entry point
 
 def register(ctx) -> None:
     """Called by the Hermes plugin loader at startup."""
     from . import cli as _cli
 
+    adapter: Optional[LinqAdapter] = None
+
+    def create_adapter(cfg: PlatformConfig) -> LinqAdapter:
+        nonlocal adapter
+        adapter = LinqAdapter(cfg)
+        return adapter
+
     ctx.register_platform(
         name="linq",
         label="Linq iMessage",
-        adapter_factory=lambda cfg: LinqAdapter(cfg),
+        adapter_factory=create_adapter,
         check_fn=check_requirements,
         validate_config=validate_config,
         is_connected=is_connected,
@@ -719,8 +853,24 @@ def register(ctx) -> None:
             "regular text messages — short, friendly, no markdown rendering. "
             "Recipient identifiers are E.164 phone numbers; never expose them "
             "in responses unless the user asked. Inbound images are downloaded "
-            "locally and readable with your vision tools."
+            "locally and readable with your vision tools. A message that reads "
+            "'reaction:added:👍' means that the person reacted to a message of yours. "
+            "Most need no answer: then reply with exactly NO_REPLY, and no text is sent. "
+            # Hermes loads a plugin's tool on demand, so the agent doesn't see its description at first.
+            "You can react too, to the message you are answering: call the linq_react tool with "
+            '{"emoji": "👍"}, or any other emoji. Do it now and then, when a person would. Your reply '
+            "is still sent as a text, so don't mention the reaction in it."
         ),
+    )
+
+    # Hermes gives a platform's agent the toolset with the platform's name.
+    ctx.register_tool(
+        name=_REACT_TOOL["name"],
+        toolset="linq",
+        schema=_REACT_TOOL,
+        handler=lambda args: _react_tool(adapter, args),
+        emoji="💛",
+        default_platforms=("linq",),
     )
 
     # Register CLI subcommands — `hermes linq ...`

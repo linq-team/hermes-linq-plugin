@@ -48,4 +48,5 @@ This repository is public. Don't put real phone numbers, messages, tokens or web
   3. Send `/status`.
   4. Text from a number that is not in `LINQ_ALLOWED_USERS`. Nothing comes back, and the message doesn't show as read.
   5. Add the number to a group. Send a plain message, which gets no reply. Then mention the agent, and reply to its answer. Each gets one reply.
-  6. Restart the gateway, and send another text.
+  6. Ask the agent to react to your text, and then to remove the reaction. React to one of its messages, and ask what you reacted with.
+  7. Restart the gateway, and send another text.
