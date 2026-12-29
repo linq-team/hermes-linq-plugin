@@ -263,7 +263,39 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.deliver(adapter, reacted(), f"event {done}"), 200)
                     await asyncio.gather(*adapter._tasks)
                 self.assertEqual(adapter.handle_message.await_count, passed_on)
+        with mock.patch.object(adapter, "_is_busy", side_effect=[True, False]), self.assertLogs(level="ERROR"):
+            adapter.handle_message.side_effect = RuntimeError("boom")
+            self.assertEqual(await self.deliver(adapter, reacted(), "event that fails"), 200)
+            await asyncio.gather(*adapter._tasks)
         self.assertFalse(adapter.handle_message.await_args.args[0].allow_gateway_control)
+
+    async def test_remembers_the_newest_message_of_each_session(self):
+        first, second = [{"type": "text", "value": "@agent one"}], [{"type": "text", "value": "@agent two"}]
+        for shared in (False, True):
+            adapter = self.adapter(allowed_users=[PERSON, "+12025559877"], group_sessions_per_user=not shared)
+            adapter._is_for_agent = mock.AsyncMock(return_value=True)
+            for number, (sender, parts) in enumerate(((PERSON, first), ("+12025559877", second))):
+                payload = received(parts, sender, is_group=True)
+                payload["data"]["id"] = f"message {number}"
+                self.assertEqual(await self.deliver(adapter, payload), 200)
+            newest = ["message 1"] if shared else ["message 0", "message 1"]
+            self.assertEqual(list(adapter._latest.values()), newest)
+
+        with mock.patch.object(self.module, "_LATEST_MAX_SIZE", 2):
+            for allowed, chats in ((False, []), (True, ["chat 1", "chat 2"])):
+                adapter = self.adapter(allowed)
+                for number in range(3):
+                    payload = received(id=f"chat {number}")
+                    payload["data"]["id"] = f"message in chat {number}"
+                    self.assertEqual(await self.deliver(adapter, payload), 200)
+                self.assertEqual(list(adapter._latest.values()), [f"message in {chat}" for chat in chats])
+
+    async def test_the_reaction_tool_refuses_wrong_arguments(self):
+        adapter = self.adapter()
+        adapter._loop = asyncio.get_running_loop()
+        with mock.patch("gateway.session_context.get_session_env", return_value="linq"):
+            for args in ({"emoji": 5}, {"emoji": ["👍"]}, {}, {"emoji": "👍", "message_id": 5}):
+                self.assertIn("must be text", json.loads(self.module._react_tool(adapter, args))["error"])
 
     async def test_ignores_other_reactions(self):
         theirs = {"is_from_me": False, "chat_id": CHAT}

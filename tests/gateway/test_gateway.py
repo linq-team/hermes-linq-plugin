@@ -232,6 +232,37 @@ class GatewayTest(unittest.TestCase):
         self.settle()
         self.assertEqual(self.sent_to(chat), [f"Reply to {first}", f"Reply to {work}"])
 
+    def test_a_reaction_does_not_interrupt_a_text_sent_while_a_turn_closes(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        self.fakes.send_seconds = 1
+        self.addCleanup(setattr, self.fakes, "send_seconds", 0)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        time.sleep(1.5)  # by now the first turn is closed
+        self.react_to_reply(chat, person, first)
+        time.sleep(1)
+        self.assertEqual(self.reaction_prompts(first), [])
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, work)
+        wait_for("the reaction", lambda: self.reaction_prompts(first))
+
+    def test_reactions_that_wait_arrive_in_order(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        for kind in ("like", "love", "laugh"):
+            self.react_to_reply(chat, person, first, kind)
+            time.sleep(0.4)
+        self.fakes.finish.set()
+        wait_for("the reactions", lambda: len(self.reaction_prompts(first)) == 3)
+        self.settle()
+        self.assertEqual([prompt[-1] for prompt in self.reaction_prompts(first)], ["👍", "\ufe0f", "😂"])
+        self.assertEqual(self.sent_to(chat), [f"Reply to {name}" for name in (first, work, first, first, first)])
+
     def test_the_agent_reacts_to_the_newest_message(self):
         person = next(people)
         chat = self.fakes.chat(person)

@@ -30,6 +30,7 @@ class Fakes:
         self.prompts = []  # the last user message of every model request
         self.system = ""  # the agent's last system prompt
         self.finish = threading.Event()  # a text with "take your time" is answered after this
+        self.send_seconds = 0  # how long Linq takes to answer a send
         self.lose_answer_to = None  # the next send with this text gets no answer
         self._chats = {}
         self._threads = {}  # message id -> the messages of its thread
@@ -183,6 +184,7 @@ class Fakes:
             if self.lose_answer_to and self.lose_answer_to in text:
                 self.lose_answer_to = None
                 return None
+        time.sleep(self.send_seconds)
         return 202, {"chat_id": chat, "message": {"id": self._keys[key], "parts": message["parts"]}}
 
 

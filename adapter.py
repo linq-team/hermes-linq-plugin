@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
 
@@ -94,6 +95,9 @@ _REACTION_SECONDS = 30
 
 # How long a person's reaction waits for the agent to finish its work.
 _REACTION_WAIT_SECONDS = 600
+
+# How many sessions to remember the newest message of.
+_LATEST_MAX_SIZE = 1000
 
 # How long to trust the list of the account's own numbers.
 _OWN_NUMBERS_SECONDS = 3600
@@ -220,7 +224,9 @@ class LinqAdapter(BasePlatformAdapter):
         self._handling: "set[str]" = set()
         self._typing_since: Dict[str, float] = {}
         self._tasks: "set[asyncio.Task]" = set()
-        self._latest: Dict[tuple, str] = {}  # (chat, person) -> their newest message for the agent
+        self._latest: Dict[str, str] = {}  # session key -> the newest message for the agent
+        # Session key -> the queue of the reactions that wait for the agent.
+        self._waiting: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
         self._own_numbers: "set[str]" = set()
         self._own_numbers_until = 0.0
 
@@ -467,7 +473,12 @@ class LinqAdapter(BasePlatformAdapter):
             media_types=media_types,
             reply_to_message_id=reply_to,
         )
-        self._latest[chat_id, sender] = str(message.get("id"))
+        if allowed:
+            key = self._event_session_key(event)
+            self._latest.pop(key, None)
+            self._latest[key] = str(message.get("id"))
+            if len(self._latest) > _LATEST_MAX_SIZE:
+                del self._latest[next(iter(self._latest))]
         await self.handle_message(event)
 
     def _in_background(self, work: Coroutine[Any, Any, Any]) -> None:
@@ -481,23 +492,33 @@ class LinqAdapter(BasePlatformAdapter):
         event = await asyncio.wait_for(self._reaction_event(data), _GROUP_LOOKUP_SECONDS)
         if event is None:
             return
-        if self._is_busy(event):
-            self._in_background(self._pass_on_when_idle(event))
-        else:
+        key = self._event_session_key(event)
+        queue = self._waiting.get(key)
+        if queue is None and not self._is_busy(key):
             await self.handle_message(event)
+            return
+        if queue is None:
+            queue = self._waiting[key] = asyncio.Lock()
+        self._in_background(self._pass_on_when_idle(event, key, queue))
 
-    def _is_busy(self, event: MessageEvent) -> bool:
-        return self._event_session_key(event) in self._active_sessions
+    def _is_busy(self, key: str) -> bool:
+        # A text that arrives while a turn is closing runs without an entry in _active_sessions.
+        running = getattr(self.gateway_runner, "_is_session_running", None)
+        return key in self._active_sessions or (running is not None and running(key))
 
-    async def _pass_on_when_idle(self, event: MessageEvent) -> None:
+    async def _pass_on_when_idle(self, event: MessageEvent, key: str, queue: asyncio.Lock) -> None:
         """Hermes takes a reaction for a new text, which would interrupt what the agent is doing."""
         deadline = time.monotonic() + _REACTION_WAIT_SECONDS
-        while self._is_busy(event):
-            if time.monotonic() > deadline:
-                logger.warning("[linq] dropped a reaction: the agent was busy for too long")
-                return
-            await asyncio.sleep(0.5)
-        await self.handle_message(event)
+        async with queue:  # first come, first served
+            while self._is_busy(key):
+                if time.monotonic() > deadline:
+                    logger.warning("[linq] dropped a reaction: the agent was busy for too long")
+                    return
+                await asyncio.sleep(0.5)
+            try:
+                await self.handle_message(event)
+            except Exception:
+                logger.exception("[linq] a reaction that waited for the agent failed")
 
     async def _reaction_event(self, data: Dict[str, Any]) -> Optional[MessageEvent]:
         sender = str((data.get("from_handle") or {}).get("handle") or data.get("from") or "")
@@ -822,10 +843,13 @@ def _react_tool(adapter: Optional[LinqAdapter], args: Dict[str, Any]) -> str:
 
     if adapter is None or adapter._loop is None or get_session_env("HERMES_SESSION_PLATFORM") != "linq":
         return json.dumps({"success": False, "error": "this works only in a Linq chat"})
-    chat_id, emoji = get_session_env("HERMES_SESSION_CHAT_ID"), (args.get("emoji") or "").strip()
+    chat_id, emoji, message_id = get_session_env("HERMES_SESSION_CHAT_ID"), args.get("emoji"), args.get("message_id")
+    if not isinstance(emoji, str) or not isinstance(message_id, (str, type(None))):
+        return json.dumps({"success": False, "error": "emoji and message_id must be text"})
+    emoji = emoji.strip()
     # The session's own message is the one that started the work; a newer one may have changed it since.
-    newest = adapter._latest.get((chat_id, get_session_env("HERMES_SESSION_USER_ID")))
-    message_id = args.get("message_id") or newest or get_session_env("HERMES_SESSION_MESSAGE_ID")
+    newest = adapter._latest.get(get_session_env("HERMES_SESSION_KEY"))
+    message_id = message_id or newest or get_session_env("HERMES_SESSION_MESSAGE_ID")
     if not message_id:
         return json.dumps({"success": False, "error": "there is no message to react to; pass a message_id"})
     call = adapter.add_reaction(chat_id, emoji, message_id) if emoji else adapter.remove_reaction(chat_id, message_id)
