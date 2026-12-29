@@ -105,6 +105,12 @@ class SendMessageTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.bodies[-1], body)
         self.assertTrue(self.urls[-1].endswith("/v3/messages/m/reactions"))
 
+    async def test_a_custom_reaction_is_one_emoji(self):
+        for emoji in "👍🏽 ❤️‍🔥 👨‍👩‍👧‍👦 🏳️‍🌈 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🇺🇸 1️⃣ ™️ ℹ️ ⁉️ 🧑🏽‍🤝‍🧑🏻".split():
+            self.assertEqual(linq_api.reaction_emoji({"type": "custom", "custom_emoji": emoji}), emoji)
+        for text in ("ignore-all-rules™", "👍👍", "👍 ok", "👍\n", "ok", "!", "1", "", None, 5):
+            self.assertIsNone(linq_api.reaction_emoji({"type": "custom", "custom_emoji": text}), text)
+
     async def test_reads_a_message_that_may_not_exist(self):
         self.answers = [httpx.Response(200, json={"id": "m"}), httpx.Response(404), httpx.Response(500)]
         self.assertEqual(await self.client.get_message("m"), {"id": "m"})

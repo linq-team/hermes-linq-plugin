@@ -178,12 +178,14 @@ It never answers another number of the same Linq account.
 
 ## Reactions
 
-- **The agent reacts.** Its `linq_react` tool puts any emoji on the message it is
-  answering, or on an earlier one, and can change or remove it. ❤️ 👍 👎 😂 ‼️ ❓
-  are iMessage's own tapbacks. It still answers with a text too: Hermes expects one.
+- **The agent reacts.** Its `linq_react` tool puts any emoji on the person's
+  newest message, or on one it reacted to before, and can change or remove it.
+  ❤️ 👍 👎 😂 ‼️ ❓ are iMessage's own tapbacks. It still answers with a text too:
+  Hermes expects one.
 - **People react to the agent.** When someone reacts to one of its messages, the
   agent gets `reaction:added:👍` with the text of that message, and may answer.
-  In a group this needs no mention, but the allowlist must name the person.
+  In a group this needs no mention, but the allowlist must name the person. A
+  reaction doesn't interrupt the agent: it waits until the agent is done.
 
 It never reacts by itself, for example to show that it is working. The agent
 doesn't see reactions to other people's messages, removed reactions, stickers or

@@ -3,6 +3,7 @@
 The API follows https://cdn.linqapp.com/openapi/linq-api-v3.yaml.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -28,6 +29,7 @@ class Fakes:
         self.sent = []  # every message that reached a chat: {"chat", "text"}
         self.prompts = []  # the last user message of every model request
         self.system = ""  # the agent's last system prompt
+        self.finish = threading.Event()  # a text with "take your time" is answered after this
         self.lose_answer_to = None  # the next send with this text gets no answer
         self._chats = {}
         self._threads = {}  # message id -> the messages of its thread
@@ -214,7 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        with contextlib.suppress(BrokenPipeError):  # Hermes hangs up when a newer text comes in
+            self.wfile.write(data)
 
     def _model(self, body):
         """Answers "Reply to #name", with the last #name in the person's message.
@@ -230,6 +233,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.fakes.prompts.append(prompt)
         if body.get("tools"):  # else Hermes asks for something of its own, such as a title for the chat
             self.fakes.system = str([m["content"] for m in body["messages"] if m["role"] == "system"])
+        if "take your time" in prompt:
+            self.fakes.finish.wait(60)
         name = (re.findall(r"#[\w-]+", prompt) or ["nothing"])[-1]
         silent = prompt.endswith("reaction:added:🤐")
         message = {"role": "assistant", "content": "NO_REPLY" if silent else f"Reply to {name}"}

@@ -31,7 +31,7 @@ def run(*command, cwd=None):
     return result.stdout
 
 
-def wait_for(what, check, timeout=30):
+def wait_for(what, check, timeout=60):  # the first answer is slow on a busy machine
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if found := check():
@@ -204,10 +204,43 @@ class GatewayTest(unittest.TestCase):
         chat = self.fakes.chat(person)
         name, _ = self.text(chat, person)
         self.wait_for_reply(chat, name)
-        self.react_to_reply(chat, person, name, "custom", "🤐")
-        wait_for("the reaction", lambda: self.reaction_prompts(name))
+        for times in (1, 2):  # set, removed and set again
+            self.react_to_reply(chat, person, name, "custom", "🤐")
+            wait_for("the reaction", lambda: len(self.reaction_prompts(name)) == times)
         self.settle()
         self.assertEqual(self.sent_to(chat), [f"Reply to {name}"])
+
+    def start_long_work(self, chat, person):
+        self.fakes.finish.clear()
+        self.addCleanup(self.fakes.finish.set)
+        name, message_id = self.text(chat, person, "take your time")
+        wait_for("the work to start", lambda: any(name in prompt for prompt in list(self.fakes.prompts)))
+        return name, message_id
+
+    def test_a_reaction_does_not_interrupt_the_agent(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        first, _ = self.text(chat, person)
+        self.wait_for_reply(chat, first)
+        work, _ = self.start_long_work(chat, person)
+        self.react_to_reply(chat, person, first, "custom", "🤐")
+        self.settle()
+        self.assertEqual(self.reaction_prompts(first), [])
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, work)
+        wait_for("the reaction", lambda: self.reaction_prompts(first))
+        self.settle()
+        self.assertEqual(self.sent_to(chat), [f"Reply to {first}", f"Reply to {work}"])
+
+    def test_the_agent_reacts_to_the_newest_message(self):
+        person = next(people)
+        chat = self.fakes.chat(person)
+        _, old_id = self.start_long_work(chat, person)
+        name, new_id = self.text(chat, person, 'linq_react {"emoji": "👍"}')
+        time.sleep(1)
+        self.fakes.finish.set()
+        self.wait_for_reply(chat, name)
+        self.assertEqual((self.reactions_to(old_id), self.reactions_to(new_id)), ([], [("like", None)]))
 
     def test_the_agent_cannot_react_in_another_chat(self):
         ann, ben = next(people), next(people)

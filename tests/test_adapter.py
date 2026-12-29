@@ -179,6 +179,10 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         await adapter.stop_typing(CHAT)
         await adapter.stop_typing(CHAT)
         self.assertEqual(adapter._client.stop_typing.await_count, 1)
+        with mock.patch.object(self.module.time, "monotonic") as clock:
+            for clock.return_value, calls in ((100, 3), (159, 3), (161, 4)):
+                await adapter.send_typing(CHAT)
+                self.assertEqual(adapter._client.start_typing.await_count, calls)
 
     async def test_typing_is_tried_again_soon_after_a_failure(self):
         adapter = self.adapter()
@@ -251,6 +255,16 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(event.source.chat_type, "group" if is_group else "dm")
             self.assertIsNone(event.message_id)
 
+    async def test_a_reaction_waits_until_the_agent_is_done(self):
+        adapter = self.reacting()
+        with mock.patch.object(self.module, "_REACTION_WAIT_SECONDS", 1):
+            for done, passed_on in ((True, 1), (False, 1)):
+                with mock.patch.object(adapter, "_is_busy", side_effect=[True, True, *([False] if done else [True] * 9)]):
+                    self.assertEqual(await self.deliver(adapter, reacted(), f"event {done}"), 200)
+                    await asyncio.gather(*adapter._tasks)
+                self.assertEqual(adapter.handle_message.await_count, passed_on)
+        self.assertFalse(adapter.handle_message.await_args.args[0].allow_gateway_control)
+
     async def test_ignores_other_reactions(self):
         theirs = {"is_from_me": False, "chat_id": CHAT}
         other_line = {"is_from_me": True, "chat_id": CHAT, "from_handle": {"handle": OTHER_LINE}}
@@ -266,6 +280,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
             ("by someone who isn't allowed", not_allowed, {}),
             ("by someone the allowlist doesn't name, in a group", self.reacting(is_group=True), stranger),
             ("by another agent of the account", self.reacting(is_group=True, group_allow_from=[OTHER_LINE]), own),
+            ("by another agent of the account, directly", self.reacting(), own),
             ("in a chat of unknown type", self.reacting(is_group=None), {}),
             ("a sticker", self.reacting(), {"reaction_type": "sticker"}),
             ("an image", self.reacting(), {"reaction_type": "custom"}),
@@ -291,6 +306,7 @@ class AdapterTest(unittest.IsolatedAsyncioTestCase):
         message["parts"][0]["reactions"].remove(mine)
         self.assertIn("no reaction", (await adapter.remove_reaction(CHAT, "m"))["error"])
         self.assertIn("no such message", (await adapter.add_reaction("another chat", "👍", "m"))["error"])
+        self.assertIn("one emoji", (await adapter.add_reaction(CHAT, "thumbs up", "m"))["error"])
         self.assertEqual(adapter._client.send_reaction.await_count, 1)
 
     async def test_a_failed_group_lookup_is_retried_by_linq(self):

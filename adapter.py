@@ -30,7 +30,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
 
 try:
     import httpx
@@ -58,7 +58,7 @@ from gateway.platforms.helpers import MessageDeduplicator, authorization_ready
 
 from . import auth as linq_auth
 from . import signing
-from .linq_api import DEFAULT_API_BASE, LinqClient, reaction_emoji
+from .linq_api import DEFAULT_API_BASE, LinqClient, is_emoji, reaction_emoji
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,9 @@ _GROUP_LOOKUP_SECONDS = 8
 
 # The agent waits for its reaction, so a lost connection must not hold it up for long.
 _REACTION_SECONDS = 30
+
+# How long a person's reaction waits for the agent to finish its work.
+_REACTION_WAIT_SECONDS = 600
 
 # How long to trust the list of the account's own numbers.
 _OWN_NUMBERS_SECONDS = 3600
@@ -216,7 +219,8 @@ class LinqAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
         self._handling: "set[str]" = set()
         self._typing_since: Dict[str, float] = {}
-        self._read_receipts: "set[asyncio.Task]" = set()
+        self._tasks: "set[asyncio.Task]" = set()
+        self._latest: Dict[tuple, str] = {}  # (chat, person) -> their newest message for the agent
         self._own_numbers: "set[str]" = set()
         self._own_numbers_until = 0.0
 
@@ -270,6 +274,8 @@ class LinqAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        for task in self._tasks:
+            task.cancel()
         await self._stop_webhook_server()
         if self._client is not None:
             await self._client.close()
@@ -416,9 +422,7 @@ class LinqAdapter(BasePlatformAdapter):
 
         # Read receipt (best-effort, fire-and-forget).
         if allowed and self._send_read_receipts and self._client is not None:
-            task = asyncio.create_task(self._client.mark_read(chat_id))
-            self._read_receipts.add(task)
-            task.add_done_callback(self._read_receipts.discard)
+            self._in_background(self._client.mark_read(chat_id))
 
         # Download image attachments to a local path so the vision tools can
         # read them.  Non-image media is noted inline (the agent at least
@@ -463,14 +467,37 @@ class LinqAdapter(BasePlatformAdapter):
             media_types=media_types,
             reply_to_message_id=reply_to,
         )
+        self._latest[chat_id, sender] = str(message.get("id"))
         await self.handle_message(event)
+
+    def _in_background(self, work: Coroutine[Any, Any, Any]) -> None:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _dispatch_reaction(self, data: Dict[str, Any]) -> None:
         """Tell the agent that a person reacted to one of its messages."""
         # On a failure this raises, and Linq delivers the reaction again.
         event = await asyncio.wait_for(self._reaction_event(data), _GROUP_LOOKUP_SECONDS)
-        if event is not None:
+        if event is None:
+            return
+        if self._is_busy(event):
+            self._in_background(self._pass_on_when_idle(event))
+        else:
             await self.handle_message(event)
+
+    def _is_busy(self, event: MessageEvent) -> bool:
+        return self._event_session_key(event) in self._active_sessions
+
+    async def _pass_on_when_idle(self, event: MessageEvent) -> None:
+        """Hermes takes a reaction for a new text, which would interrupt what the agent is doing."""
+        deadline = time.monotonic() + _REACTION_WAIT_SECONDS
+        while self._is_busy(event):
+            if time.monotonic() > deadline:
+                logger.warning("[linq] dropped a reaction: the agent was busy for too long")
+                return
+            await asyncio.sleep(0.5)
+        await self.handle_message(event)
 
     async def _reaction_event(self, data: Dict[str, Any]) -> Optional[MessageEvent]:
         sender = str((data.get("from_handle") or {}).get("handle") or data.get("from") or "")
@@ -486,7 +513,7 @@ class LinqAdapter(BasePlatformAdapter):
         chat_type = "group" if is_group else "dm"
         if self._is_sender_authorized(sender, chat_type, chat_id) is not True:
             return None
-        if is_group and (not self._is_named_sender(sender) or await self._is_own_number(sender)):
+        if (is_group and not self._is_named_sender(sender)) or await self._is_own_number(sender):
             return None
         message = await self._client.get_message(message_id)
         author = (message.get("from_handle") or {}).get("handle")
@@ -508,6 +535,7 @@ class LinqAdapter(BasePlatformAdapter):
             reply_to_text=signing.extract_text(message.get("parts") or []) or None,
             reply_to_is_own_message=True,
             reply_expected=False,  # lets the agent answer NO_REPLY, which sends nothing
+            allow_gateway_control=False,  # a reaction must not answer a question of Hermes
         )
 
     async def _is_own_number(self, sender: str) -> bool:
@@ -674,6 +702,8 @@ class LinqAdapter(BasePlatformAdapter):
         try:
             if self._client is None:
                 raise RuntimeError("Linq adapter not connected")
+            if emoji and not is_emoji(emoji):
+                raise ValueError("react with one emoji")
             message = await self._client.get_message(message_id)
             if message.get("chat_id") != chat_id:
                 raise ValueError("this chat has no such message")
@@ -777,7 +807,7 @@ _REACT_TOOL = {
                 "type": "string",
                 "description": (
                     "Optional: a message_id that an earlier call returned. "
-                    "Without it, the message you are answering."
+                    "Without it, the person's newest message."
                 ),
             },
         },
@@ -790,12 +820,14 @@ def _react_tool(adapter: Optional[LinqAdapter], args: Dict[str, Any]) -> str:
     """Runs in the agent's thread; the adapter's client belongs to the gateway's event loop."""
     from gateway.session_context import get_session_env
 
-    message_id = args.get("message_id") or get_session_env("HERMES_SESSION_MESSAGE_ID")
     if adapter is None or adapter._loop is None or get_session_env("HERMES_SESSION_PLATFORM") != "linq":
         return json.dumps({"success": False, "error": "this works only in a Linq chat"})
+    chat_id, emoji = get_session_env("HERMES_SESSION_CHAT_ID"), (args.get("emoji") or "").strip()
+    # The session's own message is the one that started the work; a newer one may have changed it since.
+    newest = adapter._latest.get((chat_id, get_session_env("HERMES_SESSION_USER_ID")))
+    message_id = args.get("message_id") or newest or get_session_env("HERMES_SESSION_MESSAGE_ID")
     if not message_id:
         return json.dumps({"success": False, "error": "there is no message to react to; pass a message_id"})
-    chat_id, emoji = get_session_env("HERMES_SESSION_CHAT_ID"), (args.get("emoji") or "").strip()
     call = adapter.add_reaction(chat_id, emoji, message_id) if emoji else adapter.remove_reaction(chat_id, message_id)
     future = asyncio.run_coroutine_threadsafe(call, adapter._loop)
     try:
@@ -857,7 +889,7 @@ def register(ctx) -> None:
             "'reaction:added:👍' means that the person reacted to a message of yours. "
             "Most need no answer: then reply with exactly NO_REPLY, and no text is sent. "
             # Hermes loads a plugin's tool on demand, so the agent doesn't see its description at first.
-            "You can react too, to the message you are answering: call the linq_react tool with "
+            "You can react too, to the person's newest message: call the linq_react tool with "
             '{"emoji": "👍"}, or any other emoji. Do it now and then, when a person would. Your reply '
             "is still sent as a text, so don't mention the reaction in it."
         ),

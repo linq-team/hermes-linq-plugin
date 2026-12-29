@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -44,6 +45,16 @@ _SIDE_EFFECT_TIMEOUT_SECONDS = 5.0
 
 # iMessage's six standard tapbacks. Every other emoji is a "custom" one.
 TAPBACKS = {"love": "❤️", "like": "👍", "dislike": "👎", "laugh": "😂", "emphasize": "‼️", "question": "❓"}
+
+
+# One emoji and nothing else: a symbol with its variants, some joined into one; a flag; or a keycap.
+_SYMBOL = (
+    r"(?:ℹ|[^\w\s\x00-\xa8\u200b-\u200f\ufe00-\ufe0f\u20e3\U0001f1e6-\U0001f1ff\U000e0000-\U000e007f])"
+    r"\ufe0f?[\U0001f3fb-\U0001f3ff]?[\U000e0020-\U000e007f]{0,7}"
+)
+_EMOJI = re.compile(
+    rf"{_SYMBOL}(?:\u200d{_SYMBOL}){{0,9}}|[\U0001f1e6-\U0001f1ff]{{2}}|[0-9#*]\ufe0f?\u20e3"
+)
 
 
 class LinqApiError(RuntimeError):
@@ -270,10 +281,17 @@ class LinqClient:
             return False
 
 
+def is_emoji(value: Any) -> bool:
+    return isinstance(value, str) and _EMOJI.fullmatch(value) is not None
+
+
 def reaction_emoji(reaction: Dict[str, Any], type_key: str = "type") -> Optional[str]:
-    """The emoji of a tapback. None for a sticker or an image, which have none."""
+    """The emoji of a tapback. None for a sticker, an image, or a text that is no emoji."""
     kind = reaction.get(type_key)
-    return reaction.get("custom_emoji") if kind == "custom" else TAPBACKS.get(kind)
+    if kind != "custom":
+        return TAPBACKS.get(kind)
+    emoji = reaction.get("custom_emoji")
+    return emoji if is_emoji(emoji) else None
 
 
 def _retry_after(resp: "httpx.Response") -> float:
